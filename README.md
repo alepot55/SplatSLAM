@@ -6,7 +6,7 @@ Rebuilds a room from ordinary video as a cloud of 3D Gaussians, with no depth se
 
 Nine seconds inside the map of a living room. Every picture is rendered from the map, none is a frame of the video. The [whole clip](https://alepot55.github.io/alepot55/projects/slam-gaussian-splatting/) lasts 17 seconds and can be paused.
 
-This is my bachelor's thesis (Honours Programme, Sapienza University of Rome, 2024), built on `splatfacto`, the Gaussian Splatting method of [Nerfstudio](https://docs.nerf.studio/).
+A bachelor's thesis (Honours Programme, Sapienza University of Rome, 2024), built on `splatfacto`, the Gaussian Splatting method of [Nerfstudio](https://docs.nerf.studio/).
 
 ## Try it
 
@@ -45,7 +45,7 @@ Training renders the map from the position of a frame, compares the two pictures
 - **It is not live.** All the frames and their camera positions have to be there before training, which takes them in random order.
 - **It does not track the camera.** `tracker.py` gives each frame a pose offset, but no optimiser receives it, so the camera positions stay the ones it was given.
 - **It turns no frame away by default.** The overlap test gives two identical views a score of 0.5, and the threshold is 0.8. With `--pipeline.covisibility-threshold 0.4`, a frame is used only if it overlaps less than 80 percent with each of the last ten. If no frame passes, training waits forever.
-- **It has no quality numbers.** I filmed a living room, a room and a kitchen, and judged the results by eye.
+- **It has no quality numbers.** It was tried on videos of a living room, a room and a kitchen, and the results were judged by eye.
 
 <p><img src=".github/readme/column.webp" width="640" alt="Left, a white column torn into streaks. Right, the same column with clean edges"></p>
 
