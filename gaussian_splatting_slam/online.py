@@ -73,9 +73,14 @@ def observation_masks(means, camera, batch):
 class OnlineMapper:
     """Consume one estimated camera and one RGB-D batch at a time."""
 
-    def __init__(self, window=5, max_points=60000, *, monogs=False, keyframe_steps=0):
+    def __init__(
+        self, window=5, max_points=60000, *, monogs=False, keyframe_steps=0, joint_window=False
+    ):
         if keyframe_steps < 0 or (keyframe_steps and not monogs):
             raise ValueError("Extra keyframe steps require MonoGS mapping and must be nonnegative")
+        if joint_window and not monogs:
+            raise ValueError("Joint window mapping requires MonoGS keyframes")
+        self.joint_window = joint_window
         self.monogs = monogs
         self.keyframe_steps = keyframe_steps
         self.window = deque(maxlen=8 if monogs else window)
@@ -255,6 +260,40 @@ class OnlineMapper:
                     random.shuffle(active)
                 yield active.pop()
 
+    def _window_views(self):
+        # The newest keyframe is at the end of the deque. Re-sample up to
+        # two distinct evicted views for each optimizer step.
+        yield from reversed(self.window)
+        yield from random.sample(self.history, min(2, len(self.history)))
+
+    def _rgbd_losses(self, outputs, sample):
+        rgb = sample["image"].float() / 255
+        depth = sample["depth_image"]
+        valid = torch.isfinite(depth) & (depth > 0.01)
+        if not valid.any():
+            raise ValueError("Mapping requires valid predicted depth")
+        # MonoGS compares accumulated axial depth (before dividing by alpha).
+        raw_z = outputs["depth"] * outputs["depth_alpha"]
+        photo = (outputs["rgb"] - rgb).abs() * (rgb.sum(-1, keepdim=True) > 0.01)
+        geometry = torch.where(valid, raw_z - depth, 0).abs()
+        return dict(main_loss=0.9 * photo.mean(), depth_loss=0.1 * geometry.mean())
+
+    def _backward_views(self, views):
+        # Accumulate the sum of view gradients with one render graph live at
+        # a time. The shape regularizer applies once per optimizer step.
+        photo = geometry = 0
+        for count, (view, sample) in enumerate(views, 1):
+            losses = self._rgbd_losses(self.model(view), sample)
+            sum(losses.values()).backward()
+            photo = photo + losses["main_loss"].detach()
+            geometry = geometry + losses["depth_loss"].detach()
+        scales = self.model.scales.exp()
+        penalty = 10 * (scales - scales.mean(dim=1, keepdim=True)).abs().mean()
+        if not torch.isfinite(photo + geometry + penalty):
+            raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
+        penalty.backward()
+        return dict(main_loss=photo / count, depth_loss=geometry / count), count
+
     def update(self, camera, batch, iterations):
         if iterations < 1:
             raise ValueError("Every mapping frame requires at least one RGB-D update")
@@ -266,13 +305,22 @@ class OnlineMapper:
             keyframe = self._select_keyframe(camera, batch)
             if keyframe and self.keyframes > 1:
                 iterations += self.keyframe_steps
+            joint = self.joint_window and keyframe and self.keyframes > 1
             views = self._mapping_views(camera, batch, keyframe, iterations)
         else:
             self.window.append((camera, batch))
         self.model.train()
+        rendered = 0
         for i in range(iterations):
+            self.model.step_cb(self.step)
+            self.optimizer.zero_grad(set_to_none=True)
             if self.monogs:
-                view, sample = next(views)
+                for group in self.optimizer.param_groups:
+                    if group["name"] == "means":
+                        group["lr"] = 0.00096 * 0.01 ** min(self.step / 30000, 1.0)
+                selected = self._window_views() if joint else (next(views),)
+                losses, count = self._backward_views(selected)
+                rendered += count
             else:
                 # Always optimize the incoming frame first, then interleave older views.
                 offset = (
@@ -281,31 +329,11 @@ class OnlineMapper:
                     else 1 + (i // 2) % (len(self.window) - 1)
                 )
                 view, sample = self.window[-1 - offset]
-            self.model.step_cb(self.step)
-            self.optimizer.zero_grad(set_to_none=True)
-            outputs = self.model(view)
-            if self.monogs:
-                for group in self.optimizer.param_groups:
-                    if group["name"] == "means":
-                        group["lr"] = 0.00096 * 0.01 ** min(self.step / 30000, 1.0)
-                rgb = sample["image"].float() / 255
-                depth = sample["depth_image"]
-                valid = torch.isfinite(depth) & (depth > 0.01)
-                if not valid.any():
-                    raise ValueError("Mapping requires valid predicted depth")
-                # MonoGS compares accumulated axial depth (before dividing by alpha).
-                raw_z = outputs["depth"] * outputs["depth_alpha"]
-                photo = (outputs["rgb"] - rgb).abs() * (rgb.sum(-1, keepdim=True) > 0.01)
-                geometry = torch.where(valid, raw_z - depth, 0).abs()
-                losses = dict(main_loss=0.9 * photo.mean(), depth_loss=0.1 * geometry.mean())
-                scales = self.model.scales.exp()
-                losses["isotropic"] = 10 * (scales - scales.mean(dim=1, keepdim=True)).abs().mean()
-            else:
-                losses = self.model.get_loss_dict(outputs, sample)
-            loss = sum(losses.values())
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
-            loss.backward()
+                losses = self.model.get_loss_dict(self.model(view), sample)
+                loss = sum(losses.values())
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
+                loss.backward()
             self.optimizer.step()
             self.step += 1
         stats = dict(
@@ -319,5 +347,10 @@ class OnlineMapper:
             weighted_depth_loss=losses["depth_loss"].item(),
         )
         if self.monogs:
-            stats.update(keyframe=keyframe, keyframes=self.keyframes, mapping_iterations=iterations)
+            stats.update(
+                keyframe=keyframe,
+                keyframes=self.keyframes,
+                mapping_iterations=iterations,
+                mapping_views=rendered,
+            )
         return stats
