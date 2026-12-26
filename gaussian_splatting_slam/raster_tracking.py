@@ -218,12 +218,25 @@ def camera_increment(twist):
     return Rotation.from_rotvec(omega), rho + a * cross + b * np.cross(omega, cross)
 
 
-def track_monogs(model, initial_pose, intrinsics, batch, iterations):
+def motion_penalty(rotation, translation, weight):
+    """Quadratic displacement from the initial camera, in radians and metres.
+
+    For a left increment the translation also rotates, preserving its norm.
+    The log-rotation norm has radial derivative equal to the rotation vector
+    for the half-squared cost. Both derivatives are in the local camera frame.
+    """
+    offset = np.concatenate((rotation.as_rotvec(), translation))
+    return 0.5 * weight * (offset @ offset), weight * offset
+
+
+def track_monogs(model, initial_pose, intrinsics, batch, iterations, *, motion_weight=0.0):
     """Optimize six camera increments against a fixed map at native RGB resolution."""
     from .tracking_loss import TrackingLoss
 
     if iterations < 1:
         raise ValueError("Tracking requires at least one pose update")
+    if not math.isfinite(motion_weight) or motion_weight < 0:
+        raise ValueError("Invalid motion penalty weight")
     objective = TrackingLoss(batch)
     scene = FrozenMap(model, initial_pose, intrinsics, *batch["image"].shape[:2], downsample=1)
     original = scene.means, scene.quats
@@ -251,6 +264,9 @@ def track_monogs(model, initial_pose, intrinsics, batch, iterations):
         if not np.isfinite(metrics).all():
             raise RuntimeError("Non-finite camera objective or gradient")
         score, mass = metrics[:2]
+        if motion_weight:
+            penalty, prior_gradient = motion_penalty(rotation, translation, motion_weight)
+            score += penalty
         if mass < 0.025:
             if not step:
                 raise RuntimeError("Insufficient map coverage for RGB-D tracking")
@@ -266,6 +282,8 @@ def track_monogs(model, initial_pose, intrinsics, batch, iterations):
         # A left camera-frame twist corresponds to rotating both world-axis
         # gradients back through the constant projection basis.
         gradient = basis.inv().apply(metrics[2:].reshape(2, 3)).reshape(6)
+        if motion_weight:
+            gradient += prior_gradient
         first = 0.9 * first + 0.1 * gradient
         second = 0.999 * second + 0.001 * gradient**2
         m = first / (1 - 0.9 ** (step + 1))
