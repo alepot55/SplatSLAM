@@ -11,3 +11,4 @@ include = ["gaussian_splatting_slam*"]
 
 [project.entry-points.'nerfstudio.method_configs']
 my-method = 'gaussian_splatting_slam.config:Method'
+metric-splatslam = 'gaussian_splatting_slam.metric:MetricMethod'

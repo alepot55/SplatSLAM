@@ -1,5 +1,22 @@
 # SplatSLAM
 
+## Metric RGB-D experiment in this fork
+
+This branch adds `gaussian_splatting_slam_rgbd` alongside Alessandro Potenza's
+[original RGB method](https://github.com/alepot55/SplatSLAM). The
+[Docker launcher and TUM adapter](https://github.com/jagennath-hari/RGBD-3DGS-SLAM/blob/feat/splatslam-metric-rgbd/docker/README.md#splatslam-offline-baseline)
+prepare the seed cloud, train with supplied camera poses and evaluate a held-out
+view. Run `./scripts/start-splatslam.sh --mode rgbd` from that repository.
+
+The new method expects a full-resolution, rectified Nerfstudio scene with
+metric camera-to-world poses, a colored PLY and a `depth_file_path` per frame.
+Each depth file is an aligned H × W float32 NumPy array of camera-axis depth
+in metres. Nonpositive and nonfinite values are ignored. The default training
+loss adds 0.2 times the mean absolute depth error at pixels with at least 0.1
+accumulated opacity. The original video workflow below remains available.
+
+## Original project
+
 Rebuilds a room from ordinary video as a cloud of 3D Gaussians, with no depth sensor.
 
 <p><a href="https://alepot55.github.io/alepot55/projects/slam-gaussian-splatting/"><picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/room-still.webp"><img src=".github/readme/room.webp" width="100%" alt="A camera moves through a living room rebuilt as 3D Gaussians: two sofas, a piano, a white column, then a dining table beside a bookcase"></picture></a></p>
