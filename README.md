@@ -10,11 +10,14 @@ streams UniDepthV2 depth and camera predictions. The
 optimizes six camera motion parameters against a frozen Gaussian map.
 Run `./scripts/start-splatslam.sh` from the parent checkout.
 
-Add `--profile monogs` to test the [MonoGS](https://github.com/muskie82/MonoGS)
+Add `--profile monogs-window` to test the [MonoGS](https://github.com/muskie82/MonoGS)
 RGB-D tracking and mapping design with this fork's renderer. It uses full
 resolution tracking, [gradient masks](gaussian_splatting_slam/tracking_loss.py),
-camera-frame pose increments and an eight-keyframe window. The parent
-supplies fixed intrinsics estimated from the first five images. Both
+camera-frame pose increments and an eight-keyframe window. Each update on
+a new keyframe accumulates gradients across active views and up to two
+older views before stepping the Gaussian optimizer. Use `--profile monogs`
+to replay one view per step. The parent supplies fixed intrinsics estimated
+from the first five images for both keyframe profiles. All
 profiles keep accepted poses fixed and omit exposure compensation and
 bundle adjustment.
 
