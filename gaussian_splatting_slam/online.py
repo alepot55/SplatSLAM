@@ -74,12 +74,22 @@ class OnlineMapper:
     """Consume one estimated camera and one RGB-D batch at a time."""
 
     def __init__(
-        self, window=5, max_points=60000, *, monogs=False, keyframe_steps=0, joint_window=False
+        self,
+        window=5,
+        max_points=60000,
+        *,
+        monogs=False,
+        keyframe_steps=0,
+        joint_window=False,
+        seed_spacing=8,
     ):
         if keyframe_steps < 0 or (keyframe_steps and not monogs):
             raise ValueError("Extra keyframe steps require MonoGS mapping and must be nonnegative")
         if joint_window and not monogs:
             raise ValueError("Joint window mapping requires MonoGS keyframes")
+        if type(seed_spacing) is not int or seed_spacing < 1:
+            raise ValueError("Gaussian seed spacing must be a positive integer")
+        self.seed_spacing = seed_spacing
         self.joint_window = joint_window
         self.monogs = monogs
         self.keyframe_steps = keyframe_steps
@@ -122,7 +132,7 @@ class OnlineMapper:
     @torch.no_grad()
     def extend(self, camera, batch):
         rendered = None if self.model is None else self.model.eval()(camera)
-        points, colors, scales = candidates(camera, batch, rendered)
+        points, colors, scales = candidates(camera, batch, rendered, stride=self.seed_spacing)
         count = 0
         if self.model is not None:
             supported, conflict = observation_masks(self.model.means, camera, batch)
