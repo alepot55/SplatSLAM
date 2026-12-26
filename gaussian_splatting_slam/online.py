@@ -1,5 +1,6 @@
 """Incremental RGB-D mapping with one persistent SplatSLAM model and Adam state."""
 
+import random
 from collections import deque
 from copy import deepcopy
 
@@ -72,13 +73,23 @@ def observation_masks(means, camera, batch):
 class OnlineMapper:
     """Consume one estimated camera and one RGB-D batch at a time."""
 
-    def __init__(self, window=5, max_points=60000):
-        self.window = deque(maxlen=window)
+    def __init__(self, window=5, max_points=60000, *, monogs=False, keyframe_steps=0):
+        if keyframe_steps < 0 or (keyframe_steps and not monogs):
+            raise ValueError("Extra keyframe steps require MonoGS mapping and must be nonnegative")
+        self.monogs = monogs
+        self.keyframe_steps = keyframe_steps
+        self.window = deque(maxlen=8 if monogs else window)
+        self.keyframes = 0
+        self.frames_since_keyframe = 0
+        self.history = []
         self.max_points = max_points
         self.step = 0
         self.model = None
         self.support = self.conflicts = None
         self.config = deepcopy(MetricMethod.config)
+        if monogs:
+            self.config.pipeline.model.background_color = "black"
+            self.config.pipeline.model.depth_loss_weight = 0.1
         if window < 1 or max_points < 100:
             raise ValueError("Expected a positive window and capacity for at least 100 Gaussians")
 
@@ -99,6 +110,8 @@ class OnlineMapper:
             name = next(n for n, p in self.model.named_parameters() if p is param)
             cfg = self.config.optimizers[key]["optimizer"]
             groups.append(dict(name=name, params=[param], lr=cfg.lr, eps=cfg.eps))
+            if self.monogs and name == "scales":
+                groups[-1]["lr"] = 0.006
         self.optimizer = torch.optim.Adam(groups)
 
     @torch.no_grad()
@@ -156,29 +169,146 @@ class OnlineMapper:
             )
         return n, removed
 
+    @torch.no_grad()
+    def _select_keyframe(self, camera, batch):
+        """Adapt MonoGS RGB-D overlap and motion tests to predicted depth."""
+        if self.window:
+            self.frames_since_keyframe += 1
+            building = len(self.window) < self.window.maxlen
+            if building and self.frames_since_keyframe < 5:
+                return False
+
+            # Project the same surviving map into both views. A depth-consistent
+            # center approximates visibility without retaining stale splat IDs
+            # across pruning and insertion.
+            means = self.model.means
+            current, _ = observation_masks(means, camera, batch)
+            previous, _ = observation_masks(means, *self.window[-1])
+            overlap = (current & previous).sum() / (current | previous).sum().clamp_min(1)
+            if building:
+                accept = overlap < 0.9
+            else:
+                depth = batch["depth_image"]
+                median = depth[torch.isfinite(depth) & (depth > 0)].median()
+                center = camera.camera_to_worlds[0, :, 3]
+                last = self.window[-1][0].camera_to_worlds[0, :, 3]
+                distance = (center - last).norm()
+                accept = (distance > 0.08 * median) | ((overlap < 0.9) & (distance > 0.05 * median))
+            if not accept:
+                return False
+            if len(self.window) > 1:
+                self._evict_keyframe(current, camera)
+
+        self.window.append((camera, batch))
+        self.keyframes += 1
+        self.frames_since_keyframe = 0
+        return True
+
+    @torch.no_grad()
+    def _evict_keyframe(self, current, camera):
+        # Protect the incoming view and its immediate predecessor. Prefer
+        # removing old views with little overlap, then spatially redundant ones.
+        candidates = list(self.window)[:-1]
+        masks = torch.stack([observation_masks(self.model.means, *view)[0] for view in candidates])
+        denominator = torch.minimum(masks.sum(1), current.sum()).clamp_min(1)
+        overlap = (masks & current).sum(1) / denominator
+        stale = (overlap <= 0.3).tolist()
+        if any(stale):
+            index = stale.index(True)
+        elif len(self.window) == self.window.maxlen:
+            centers = torch.stack([v.camera_to_worlds[0, :, 3] for v, _ in candidates])
+            distances = torch.cdist(centers, centers)
+            distances.fill_diagonal_(torch.inf)
+            redundancy = (distances + 1e-6).reciprocal().sum(1)
+            distance = (centers - camera.camera_to_worlds[0, :, 3]).norm(dim=1)
+            index = int((distance.sqrt() * redundancy).argmax())
+        else:
+            return
+
+        old = self.window[index]
+        del self.window[index]
+        # Uniform reservoir over all evicted keyframes, bounded to 16 RGB-D
+        # pairs even on full-length runs. Each keyframe leaves the window once.
+        if len(self.history) < 16:
+            self.history.append(old)
+        else:
+            slot = random.randrange(self.keyframes - len(self.window))
+            if slot < len(self.history):
+                self.history[slot] = old
+
+    def _mapping_views(self, camera, batch, keyframe, iterations):
+        # Use one view per update so the gradient graph stays small. Always
+        # supervise the incoming RGB-D frame, including non-keyframes.
+        yield camera, batch
+        active = list(self.window)
+        if keyframe:
+            active.pop()
+        random.shuffle(active)
+        for i in range(1, iterations):
+            if self.history and i % 4 == 3:
+                yield random.choice(self.history)
+            else:
+                if not active:
+                    active = list(self.window)
+                    if not keyframe:
+                        active.append((camera, batch))
+                    random.shuffle(active)
+                yield active.pop()
+
     def update(self, camera, batch, iterations):
         if iterations < 1:
             raise ValueError("Every mapping frame requires at least one RGB-D update")
         added, removed = self.extend(camera, batch)
-        self.window.append((camera, batch))
+        if self.monogs:
+            # Keep the checkpoint layout compatible with Splatfacto while
+            # reproducing view-independent colour (zero higher SH orders).
+            self.model.features_rest.requires_grad_(False)
+            keyframe = self._select_keyframe(camera, batch)
+            if keyframe and self.keyframes > 1:
+                iterations += self.keyframe_steps
+            views = self._mapping_views(camera, batch, keyframe, iterations)
+        else:
+            self.window.append((camera, batch))
         self.model.train()
         for i in range(iterations):
-            # Always optimize the incoming frame first, then interleave older views.
-            offset = (
-                0 if i % 2 == 0 or len(self.window) == 1 else 1 + (i // 2) % (len(self.window) - 1)
-            )
-            view, sample = self.window[-1 - offset]
+            if self.monogs:
+                view, sample = next(views)
+            else:
+                # Always optimize the incoming frame first, then interleave older views.
+                offset = (
+                    0
+                    if i % 2 == 0 or len(self.window) == 1
+                    else 1 + (i // 2) % (len(self.window) - 1)
+                )
+                view, sample = self.window[-1 - offset]
             self.model.step_cb(self.step)
             self.optimizer.zero_grad(set_to_none=True)
             outputs = self.model(view)
-            losses = self.model.get_loss_dict(outputs, sample)
+            if self.monogs:
+                for group in self.optimizer.param_groups:
+                    if group["name"] == "means":
+                        group["lr"] = 0.00096 * 0.01 ** min(self.step / 30000, 1.0)
+                rgb = sample["image"].float() / 255
+                depth = sample["depth_image"]
+                valid = torch.isfinite(depth) & (depth > 0.01)
+                if not valid.any():
+                    raise ValueError("Mapping requires valid predicted depth")
+                # MonoGS compares accumulated axial depth (before dividing by alpha).
+                raw_z = outputs["depth"] * outputs["depth_alpha"]
+                photo = (outputs["rgb"] - rgb).abs() * (rgb.sum(-1, keepdim=True) > 0.01)
+                geometry = torch.where(valid, raw_z - depth, 0).abs()
+                losses = dict(main_loss=0.9 * photo.mean(), depth_loss=0.1 * geometry.mean())
+                scales = self.model.scales.exp()
+                losses["isotropic"] = 10 * (scales - scales.mean(dim=1, keepdim=True)).abs().mean()
+            else:
+                losses = self.model.get_loss_dict(outputs, sample)
             loss = sum(losses.values())
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
             loss.backward()
             self.optimizer.step()
             self.step += 1
-        return dict(
+        stats = dict(
             step=self.step,
             added=added,
             removed=removed,
@@ -188,3 +318,6 @@ class OnlineMapper:
             rgb_loss=losses["main_loss"].item(),
             weighted_depth_loss=losses["depth_loss"].item(),
         )
+        if self.monogs:
+            stats.update(keyframe=keyframe, keyframes=self.keyframes, mapping_iterations=iterations)
+        return stats

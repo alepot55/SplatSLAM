@@ -2,12 +2,14 @@
 
 import math
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from gsplat._torch_impl import quat_to_rotmat
 from gsplat.project_gaussians import project_gaussians
 from gsplat.sh import spherical_harmonics
 from nerfstudio.models.splatfacto import projection_matrix
+from scipy.spatial.transform import Rotation
 
 from .tracking_raster import rasterize
 
@@ -101,7 +103,7 @@ class FrozenMap:
             ((self.w + 15) // 16, (self.h + 15) // 16, 1),
         )
 
-    def render(self, delta):
+    def render(self, delta, *, normalize=True):
         # Delta is a local world-axis rotation vector plus translation in metres.
         xyz, rotated = _PoseTransform.apply(self.means, self.quats, delta)
         xy, z, radii, conics, hits, _ = project_gaussians(
@@ -131,6 +133,8 @@ class FrozenMap:
             self.h,
             self.w,
         )
+        if not normalize:
+            return image[..., :3], image[..., 3], alpha
         normalized = image / alpha[..., None].clamp_min(1e-5)
         return normalized[..., :3], normalized[..., 3], alpha
 
@@ -157,10 +161,7 @@ def track(model, initial_pose, intrinsics, batch, iterations):
         raise ValueError("Tracking requires valid predicted depth")
     depth = torch.where(valid, depth, 0)
     delta = initial_pose.new_zeros(6, requires_grad=True)
-    exposure = initial_pose.new_zeros(2, requires_grad=True)
-    optimizer = torch.optim.Adam(
-        [{"params": [delta]}, {"params": [exposure], "lr": 0.005}], fused=True
-    )
+    optimizer = torch.optim.Adam([delta], fused=True)
     best_loss = math.inf
     for step in range(iterations + 1):
         # Score the last update without constructing another gradient graph.
@@ -170,16 +171,15 @@ def track(model, initial_pose, intrinsics, batch, iterations):
             # camera hide difficult pixels by lowering the support weight.
             weight = alpha.detach().square() * valid
             support = weight.sum()
-            photo = (rgb * exposure[0].exp() + exposure[1] - target).abs().mean(-1)
+            photo = (rgb - target).abs().mean(-1)
             geometric = (z - depth).abs().clamp(max=0.5)
             loss = ((photo + 0.2 * geometric) * weight).sum() / support.clamp_min(1e-8)
-            loss = loss + 0.1 * exposure.square().sum()
         stats = [loss.detach().view(1), support.view(1)]
         if step < iterations:
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            stats.extend((delta.grad, exposure.grad))
-        # A single host read checks support, score and all pose/exposure
+            stats.append(delta.grad)
+        # A single host read checks support, score and all pose
         # gradients. Empty bins produce zero coverage, never an opaque image.
         score, mass, *gradients = torch.cat(stats).tolist()
         if mass < 0.025 * weight.numel():
@@ -202,4 +202,91 @@ def track(model, initial_pose, intrinsics, batch, iterations):
         optimizer.step()
     return scene.camera_pose(best_delta), dict(
         tracking_initial=start, tracking_loss=best_loss, tracking_support=coverage
+    )
+
+
+def camera_increment(twist):
+    """SE(3) exponential in camera coordinates, ordered rotation then translation."""
+    omega, rho = twist[:3], twist[3:]
+    angle = np.linalg.norm(omega)
+    if angle < 1e-5:
+        a, b = 0.5, 1.0 / 6.0
+    else:
+        a = (1 - np.cos(angle)) / angle**2
+        b = (angle - np.sin(angle)) / angle**3
+    cross = np.cross(omega, rho)
+    return Rotation.from_rotvec(omega), rho + a * cross + b * np.cross(omega, cross)
+
+
+def track_monogs(model, initial_pose, intrinsics, batch, iterations):
+    """Optimize six camera increments against a fixed map at native RGB resolution."""
+    from .tracking_loss import TrackingLoss
+
+    if iterations < 1:
+        raise ValueError("Tracking requires at least one pose update")
+    objective = TrackingLoss(batch)
+    scene = FrozenMap(model, initial_pose, intrinsics, *batch["image"].shape[:2], downsample=1)
+    original = scene.means, scene.quats
+    # The camera basis is fixed for projection. Transform a fresh copy of the
+    # original splats for each accumulated pose, then differentiate at zero.
+    origin = initial_pose.detach().cpu().double().numpy()
+    basis = Rotation.from_matrix(origin[:3, :3])
+    rotation, translation = Rotation.identity(), np.zeros(3)
+    local = initial_pose.new_zeros(6, requires_grad=True)
+    # Adam state persists across retractions. Keep the six scalars in float64
+    # on the host alongside the convergence test and SE(3) composition.
+    first, second = np.zeros(6), np.zeros(6)
+    rates = np.array([0.003] * 3 + [0.001] * 3)
+    best = math.inf
+    converged = False
+    for step in range(iterations + 1):
+        final = step == iterations or converged
+        with torch.set_grad_enabled(not final):
+            rgb, z, alpha = scene.render(local, normalize=False)
+            loss, support = objective(rgb, z, alpha)
+        values = [loss.detach().view(1), support.view(1)]
+        if not final:
+            values.append(torch.autograd.grad(loss, local)[0])
+        metrics = torch.cat(values).cpu().double().numpy()
+        if not np.isfinite(metrics).all():
+            raise RuntimeError("Non-finite camera objective or gradient")
+        score, mass = metrics[:2]
+        if mass < 0.025:
+            if not step:
+                raise RuntimeError("Insufficient map coverage for RGB-D tracking")
+            break
+        if not step:
+            start = score
+        if score < best:
+            best, coverage = score, mass
+            best_rotation, best_translation = rotation, translation
+        if final:
+            break
+
+        # A left camera-frame twist corresponds to rotating both world-axis
+        # gradients back through the constant projection basis.
+        gradient = basis.inv().apply(metrics[2:].reshape(2, 3)).reshape(6)
+        first = 0.9 * first + 0.1 * gradient
+        second = 0.999 * second + 0.001 * gradient**2
+        m = first / (1 - 0.9 ** (step + 1))
+        v = second / (1 - 0.999 ** (step + 1))
+        twist = -rates * m / (np.sqrt(v) + 1e-8)
+        converged = np.linalg.norm(twist) < 1e-4
+        dr, dt = camera_increment(twist)
+        rotation, translation = dr * rotation, dr.apply(translation) + dt
+        # Encode the cumulative transform for the frozen-map CUDA kernel.
+        q = (basis * rotation * basis.inv()).as_quat()
+        update = np.concatenate((2 * q[:3] / q[3], basis.apply(translation)))
+        scene.means, scene.quats = _PoseTransform.apply(*original, local.new_tensor(update))
+
+    pose = np.eye(4)
+    corrected = basis * best_rotation.inv()
+    pose[:3, :3] = corrected.as_matrix()
+    pose[:3, 3] = origin[:3, 3] - corrected.apply(best_translation)
+    return initial_pose.new_tensor(pose), dict(
+        tracking_initial=float(start),
+        tracking_loss=float(best),
+        tracking_support=float(coverage),
+        tracking_iterations=step,
+        tracking_converged=bool(converged),
     )
