@@ -1,0 +1,279 @@
+// Tracking-only RGB + axial depth. The map has frozen colors and opacity.
+// The caller supplies sorted tile lists and differentiates normalization by
+// accumulated opacity. Image coordinates and tile size match gsplat 0.1.3.
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <torch/csrc/utils/pybind.h>
+#include <pybind11/stl.h>
+#include <climits>
+#include <cstdint>
+#include <vector>
+
+namespace {
+using at::Tensor;
+constexpr int side = 16;
+constexpr int threads = side * side;
+constexpr float cap = 0.999f;
+constexpr float cutoff = 1.f / 255.f;
+constexpr unsigned mask = 0xffffffffu;
+
+struct Scene {
+    const int *ids;
+    const int2 *bins;
+    const float2 *xy;
+    const float3 *conics;
+    const float4 *features;
+    const float *opacity;
+    int points, intersections;
+};
+
+// One cooperative load per Gaussian per tile. Broadcast shared reads to
+// all pixels in the block instead of gathering the same splat repeatedly.
+struct Batch {
+    float3 center[threads];
+    float3 conic[threads];
+    float4 feature[threads];
+    int id[threads];
+
+    __device__ void load(Scene s, int lane, int index) {
+        int g = s.ids[index];
+        if (static_cast<unsigned>(g) >= static_cast<unsigned>(s.points)) {
+            center[lane] = {0.f, 0.f, 0.f};
+            conic[lane] = {0.f, 0.f, 0.f};
+            feature[lane] = {0.f, 0.f, 0.f, 0.f};
+            id[lane] = 0;
+            return;
+        }
+        float2 p = s.xy[g];
+        center[lane] = {p.x, p.y, s.opacity[g]};
+        conic[lane] = s.conics[g];
+        feature[lane] = s.features[g];
+        id[lane] = g;
+    }
+};
+
+__device__ __forceinline__ float opacity_at(float dx, float dy, float3 c, float opacity) {
+    float sigma = 0.5f * (c.x * dx * dx + c.z * dy * dy) + c.y * dx * dy;
+    return sigma < 0.f ? 0.f : opacity * __expf(-sigma);
+}
+
+__device__ __forceinline__ int2 range_for_tile(Scene s) {
+    int2 r = s.bins[blockIdx.y * gridDim.x + blockIdx.x];
+    if (r.x < 0 || r.x > r.y || r.y > s.intersections) return {0, 0};
+    return r;
+}
+
+__global__ void composite(Scene s, int h, int w, float4 *image, float *trans, int *last) {
+    __shared__ Batch batch;
+    const int lane = threadIdx.x;
+    const int x = blockIdx.x * side + lane % side;
+    const int y = blockIdx.y * side + lane / side;
+    const bool inside = x < w && y < h;
+    const int2 r = range_for_tile(s);
+    bool done = !inside;
+    int idx = -1;
+    float t = 1.f;
+    float4 v = {0.f, 0.f, 0.f, 0.f};
+
+    for (int base = r.x; base < r.y; ) {
+        if (!__syncthreads_count(!done)) break;
+        const int count = min(threads, r.y - base);
+        if (lane < count) batch.load(s, lane, base + lane);
+        __syncthreads();
+        if (!done) {
+            for (int j = 0; j < count; ++j) {
+                const float3 p = batch.center[j];
+                const float a = fminf(cap, opacity_at(p.x - x, p.y - y, batch.conic[j], p.z));
+                if (a < cutoff) continue;
+                const float next = t * (1.f - a);
+                if (next <= 1.e-4f) {
+                    done = true;
+                    break;
+                }
+                const float4 f = batch.feature[j];
+                const float weight = a * t;
+                v.x += weight * f.x;
+                v.y += weight * f.y;
+                v.z += weight * f.z;
+                v.w += weight * f.w;
+                t = next;
+                idx = base + j;  // inclusive last accepted contribution
+            }
+        }
+        base += count;
+    }
+    if (inside) {
+        const int i = y * w + x;
+        image[i] = v;
+        trans[i] = t;
+        last[i] = idx;
+    }
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int k = 16; k; k >>= 1) v += __shfl_down_sync(mask, v, k);
+    return v;
+}
+
+__global__ void composite_vjp(
+    Scene s, int h, int w, const float *trans, const int *last,
+    const float4 *grad_image, const float *grad_alpha,
+    float2 *dxy, float3 *dconic, float4 *dfeature
+) {
+    __shared__ Batch batch;
+    const int lane = threadIdx.x;
+    const int x = blockIdx.x * side + lane % side;
+    const int y = blockIdx.y * side + lane / side;
+    const int2 r = range_for_tile(s);
+    const bool inside = x < w && y < h;
+    const int i = inside ? y * w + x : 0;
+    const int idx = inside ? last[i] : -1;
+    const float4 v = grad_image[i];
+    float t = trans[i];
+    // Dot the suffix of the composited features with the upstream gradient.
+    // This scalar suffices to differentiate all four channels, including
+    // their dependence on transmittance and on alpha = 1 - final_T.
+    float suffix = -t * grad_alpha[i];
+    int warp_last = idx;
+    #pragma unroll
+    for (int k = 16; k; k >>= 1)
+        warp_last = max(warp_last, __shfl_xor_sync(mask, warp_last, k));
+
+    for (int end = r.y; end > r.x; ) {
+        const int count = min(threads, end - r.x);
+        __syncthreads();
+        if (lane < count) batch.load(s, lane, end - 1 - lane);
+        __syncthreads();
+        for (int j = max(0, end - 1 - warp_last); j < count; ++j) {
+            const float3 p = batch.center[j];
+            const float3 c = batch.conic[j];
+            const float dx = p.x - x, dy = p.y - y;
+            const float raw = opacity_at(dx, dy, c, p.z);
+            const bool active = idx >= end - 1 - j && raw >= cutoff;
+            if (!__any_sync(mask, active)) continue;
+
+            float ds = 0.f, dz = 0.f;
+            if (active) {
+                const float a = fminf(cap, raw);
+                const float inv = 1.f / (1.f - a);
+                t *= inv;
+                const float4 f = batch.feature[j];
+                const float dot = f.x * v.x + f.y * v.y + f.z * v.z + f.w * v.w;
+                const float weight = a * t;
+                // Clipped opacity is locally constant. The depth feature
+                // still contributes a gradient even for an opaque splat.
+                if (raw < cap) ds = -raw * (t * dot - suffix * inv);
+                suffix += weight * dot;
+                dz = weight * v.w;
+            }
+
+            // All lanes process the same Gaussian. Reduce before atomics.
+            const float gx = warp_sum(ds * (c.x * dx + c.y * dy));
+            const float gy = warp_sum(ds * (c.y * dx + c.z * dy));
+            const float xx = warp_sum(0.5f * ds * dx * dx);
+            const float xy = warp_sum(ds * dx * dy);
+            const float yy = warp_sum(0.5f * ds * dy * dy);
+            dz = warp_sum(dz);
+            if ((lane & 31) == 0) {
+                const int g = batch.id[j];
+                atomicAdd(&dxy[g].x, gx);
+                atomicAdd(&dxy[g].y, gy);
+                atomicAdd(&dconic[g].x, xx);
+                // Full packed derivative. The projection adapter converts
+                // this to gsplat's symmetric 2x2 matrix convention.
+                atomicAdd(&dconic[g].y, xy);
+                atomicAdd(&dconic[g].z, yy);
+                atomicAdd(&dfeature[g].w, dz);
+            }
+        }
+        end -= count;
+    }
+}
+
+void check(const Tensor &x, const Tensor &ref, at::ScalarType dtype, int align = 4) {
+    TORCH_CHECK(x.is_cuda() && x.device() == ref.device() && x.scalar_type() == dtype &&
+                x.is_contiguous(), "Expected a contiguous tensor on the tracking GPU with type ", dtype);
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % align == 0, "Misaligned tracking input");
+}
+
+Scene scene(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins, const Tensor &xy,
+            const Tensor &conics, const Tensor &features, const Tensor &opacity) {
+    check(xy, xy, at::kFloat, 8);
+    check(conics, xy, at::kFloat);
+    check(features, xy, at::kFloat, 16);
+    check(opacity, xy, at::kFloat);
+    check(ids, xy, at::kInt);
+    check(bins, xy, at::kInt, 8);
+    TORCH_CHECK(h > 0 && w > 0 && h <= 65535 * side && w <= INT_MAX / h, "Invalid tracking size");
+    const int64_t tiles = ((w + side - 1) / side) * ((h + side - 1) / side);
+    TORCH_CHECK(ids.numel() <= INT_MAX && bins.dim() == 2 && bins.size(1) == 2 &&
+                bins.size(0) >= tiles, "Invalid tile list");
+    const auto n = xy.size(0);
+    TORCH_CHECK(n <= INT_MAX && xy.dim() == 2 && xy.size(1) == 2 &&
+                conics.dim() == 2 && conics.size(0) == n && conics.size(1) == 3 &&
+                features.dim() == 2 && features.size(0) == n && features.size(1) == 4 &&
+                opacity.numel() == n, "Expected Nx2 centers, Nx3 conics, Nx4 RGBZ and N opacities");
+    return {ids.data_ptr<int>(), reinterpret_cast<const int2 *>(bins.data_ptr<int>()),
+            reinterpret_cast<const float2 *>(xy.data_ptr<float>()),
+            reinterpret_cast<const float3 *>(conics.data_ptr<float>()),
+            reinterpret_cast<const float4 *>(features.data_ptr<float>()),
+            opacity.data_ptr<float>(), static_cast<int>(n), static_cast<int>(ids.numel())};
+}
+
+std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins,
+                            const Tensor &xy, const Tensor &conics, const Tensor &features,
+                            const Tensor &opacity) {
+    auto s = scene(h, w, ids, bins, xy, conics, features, opacity);
+    c10::cuda::CUDAGuard guard(xy.device());
+    auto img = at::empty({h, w, 4}, xy.options());
+    auto trans = at::empty({h, w}, xy.options());
+    auto last = at::empty({h, w}, ids.options());
+    const dim3 grid((w + side - 1) / side, (h + side - 1) / side);
+    composite<<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        s, h, w, reinterpret_cast<float4 *>(img.data_ptr<float>()),
+        trans.data_ptr<float>(), last.data_ptr<int>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {img, trans, last};
+}
+
+std::vector<Tensor> backward(
+    const Tensor &ids, const Tensor &bins, const Tensor &xy, const Tensor &conics,
+    const Tensor &features, const Tensor &opacity, const Tensor &trans, const Tensor &last,
+    Tensor grad_image, Tensor grad_alpha
+) {
+    TORCH_CHECK(trans.dim() == 2, "Expected HxW transmittance");
+    const auto h = trans.size(0), w = trans.size(1);
+    auto s = scene(h, w, ids, bins, xy, conics, features, opacity);
+    c10::cuda::CUDAGuard guard(xy.device());
+    grad_image = grad_image.contiguous();
+    grad_alpha = grad_alpha.contiguous();
+    check(trans, xy, at::kFloat);
+    check(last, xy, at::kInt);
+    check(grad_image, xy, at::kFloat, 16);
+    check(grad_alpha, xy, at::kFloat);
+    TORCH_CHECK(last.sizes() == trans.sizes() && grad_alpha.sizes() == trans.sizes() &&
+                grad_image.dim() == 3 && grad_image.size(0) == h &&
+                grad_image.size(1) == w && grad_image.size(2) == 4,
+                "Invalid tracking output gradients");
+    auto dxy = at::zeros_like(xy);
+    auto dc = at::zeros_like(conics);
+    auto df = at::zeros_like(features);
+    const dim3 grid((w + side - 1) / side, (h + side - 1) / side);
+    composite_vjp<<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        s, h, w, trans.data_ptr<float>(), last.data_ptr<int>(),
+        reinterpret_cast<const float4 *>(grad_image.data_ptr<float>()), grad_alpha.data_ptr<float>(),
+        reinterpret_cast<float2 *>(dxy.data_ptr<float>()),
+        reinterpret_cast<float3 *>(dc.data_ptr<float>()),
+        reinterpret_cast<float4 *>(df.data_ptr<float>()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {dxy, dc, df};
+}
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("forward", &forward);
+    m.def("backward", &backward);
+}

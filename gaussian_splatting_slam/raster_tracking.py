@@ -6,9 +6,16 @@ import torch
 import torch.nn.functional as F
 from gsplat._torch_impl import quat_to_rotmat
 from gsplat.project_gaussians import project_gaussians
-from gsplat.rasterize import rasterize_gaussians
 from gsplat.sh import spherical_harmonics
 from nerfstudio.models.splatfacto import projection_matrix
+
+from .tracking_raster import rasterize
+
+
+def _symmetric_conic_grad(grad):
+    result = grad.clone()
+    result[:, 1].mul_(0.5)
+    return result
 
 
 def rotate_quats(q, quats):
@@ -78,8 +85,10 @@ class FrozenMap:
         xy, z, radii, conics, hits, _ = project_gaussians(
             xyz, self.scales, 1, rotate_quats(q, self.quats), *self.projection
         )
-        if not hits.any():
-            raise RuntimeError("Tracking lost all projected Gaussians")
+        if conics.requires_grad:
+            # gsplat 0.1.3 expands the conic VJP to a symmetric 2x2
+            # matrix, so each off-diagonal gets half the scalar derivative.
+            conics.register_hook(_symmetric_conic_grad)
         # Rasterize z as a feature to differentiate axial depth as well as screen motion.
         features = torch.cat((self.colors, z[:, None]), dim=1)
         # Exactly coplanar splats have no unique visibility order. Keep each
@@ -92,7 +101,7 @@ class FrozenMap:
                 order = z.new_zeros(self.group_count)
                 order.scatter_reduce_(0, self.order_groups, full_z, "mean", include_self=False)
                 sort_depth = order[self.order_groups]
-        image, alpha = rasterize_gaussians(
+        image, alpha = rasterize(
             xy,
             sort_depth,
             radii,
@@ -102,8 +111,6 @@ class FrozenMap:
             self.opacity,
             self.h,
             self.w,
-            background=xyz.new_zeros(4),
-            return_alpha=True,
         )
         normalized = image / alpha[..., None].clamp_min(1e-5)
         return normalized[..., :3], normalized[..., 3], alpha
@@ -129,39 +136,51 @@ def track(model, initial_pose, intrinsics, batch, iterations):
     valid = torch.isfinite(depth) & (depth > 0)
     if not valid.any():
         raise ValueError("Tracking requires valid predicted depth")
+    depth = torch.where(valid, depth, 0)
     delta = initial_pose.new_zeros(6, requires_grad=True)
     exposure = initial_pose.new_zeros(2, requires_grad=True)
-    optimizer = torch.optim.Adam([{"params": [delta]}, {"params": [exposure], "lr": 0.005}])
+    optimizer = torch.optim.Adam(
+        [{"params": [delta]}, {"params": [exposure], "lr": 0.005}], fused=True
+    )
     best_loss = math.inf
     for step in range(iterations + 1):
-        rgb, z, alpha = scene.render(delta)
-        # Keep support fixed during each backward pass to prevent hiding errors by moving away.
-        weight = alpha.detach().square() * valid
-        support = weight.sum()
-        if support < 0.025 * weight.numel():
+        # Score the last update without constructing another gradient graph.
+        with torch.set_grad_enabled(step < iterations):
+            rgb, z, alpha = scene.render(delta)
+            # Differentiate normalized RGB and depth, but do not let the
+            # camera hide difficult pixels by lowering the support weight.
+            weight = alpha.detach().square() * valid
+            support = weight.sum()
+            photo = (rgb * exposure[0].exp() + exposure[1] - target).abs().mean(-1)
+            geometric = (z - depth).abs().clamp(max=0.5)
+            loss = ((photo + 0.2 * geometric) * weight).sum() / support.clamp_min(1e-8)
+            loss = loss + 0.1 * exposure.square().sum()
+        stats = [loss.detach().view(1), support.view(1)]
+        if step < iterations:
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            stats.extend((delta.grad, exposure.grad))
+        # A single host read checks support, score and all pose/exposure
+        # gradients. Empty bins produce zero coverage, never an opaque image.
+        score, mass, *gradients = torch.cat(stats).tolist()
+        if mass < 0.025 * weight.numel():
             if step == 0:
                 raise RuntimeError("Insufficient map coverage for RGB-D tracking")
             break
-        photo = (rgb * exposure[0].exp() + exposure[1] - target).abs().mean(-1)
-        geometric = (z - torch.where(valid, depth, 0)).abs().clamp(max=0.5)
-        loss = ((photo + 0.2 * geometric) * weight).sum() / support + 0.1 * exposure.square().sum()
-        score = loss.item()
-        if not math.isfinite(score):
+        if not math.isfinite(score) or not math.isfinite(mass):
             raise RuntimeError("Non-finite tracking objective")
         if step == 0:
             start = score
         if score < best_loss:
             best_loss = score
-            best_pose = scene.camera_pose(delta)
-            coverage = (support / weight.numel()).item()
+            best_delta = delta.detach().clone()
+            coverage = mass / weight.numel()
         if step == iterations:
             break
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        if not torch.isfinite(delta.grad).all():
+        if not all(map(math.isfinite, gradients)):
             raise RuntimeError("Invalid camera gradient")
         optimizer.param_groups[0]["lr"] = 0.003 * (1 - 0.9 * step / iterations)
         optimizer.step()
-    return best_pose, dict(
+    return scene.camera_pose(best_delta), dict(
         tracking_initial=start, tracking_loss=best_loss, tracking_support=coverage
     )

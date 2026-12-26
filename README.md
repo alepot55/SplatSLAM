@@ -9,6 +9,19 @@ streams UniDepthV2 depth and camera predictions. The
 [RGB-D raster tracker](gaussian_splatting_slam/raster_tracking.py)
 optimizes camera motion and exposure against a frozen Gaussian map. Run `./scripts/start-splatslam.sh` from the parent checkout.
 
+The parent Docker builder compiles the [tracking CUDA extension](gaussian_splatting_slam/cuda/tracking.cu)
+for its pinned PyTorch and gsplat versions. It composites RGB and axial depth
+in one pass and differentiates projected centres, conics and depth. The mapper
+continues to use gsplat for training. For a standalone tracker in the same
+environment with NVCC and Ninja, run the following once in the tracking
+process from this checkout before calling `track`.
+
+```python
+from torch.utils.cpp_extension import load
+
+load("_splatslam_rgbd", ["gaussian_splatting_slam/cuda/tracking.cu"], extra_cuda_cflags=["-O3"])
+```
+
 `OnlineMapper.update(camera, batch, iterations)` consumes one estimated
 Nerfstudio camera, an H × W × 3 RGB8 tensor and aligned H × W × 1 float32
 camera-axis depth in metres on CUDA. The first frame initializes the map.
