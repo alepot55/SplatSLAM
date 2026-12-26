@@ -107,8 +107,10 @@ def depth_loss(prediction, target, alpha):
     if prediction.shape != target.shape or alpha.shape != target.shape:
         raise ValueError("Expected matching H x W x 1 depth and accumulation tensors")
     valid = torch.isfinite(target) & (target > 0) & (alpha >= 0.1)
+    if not valid.any():
+        raise ValueError("No valid depth supervision in this view")
     residual = torch.where(valid, prediction - target, 0.0)
-    return residual.abs().sum() / valid.sum().clamp_min(1)
+    return residual.abs().sum() / valid.sum()
 
 
 @dataclass
@@ -119,7 +121,7 @@ class MetricModelConfig(MyModelConfig):
 class MetricModel(MyModel):
     def get_outputs(self, camera):
         outputs = super().get_outputs(camera)
-        if self.training and self.config.depth_loss_weight:
+        if self.training:
             if self._get_downscale_factor() != 1:
                 raise ValueError("Depth supervision requires full-resolution rendering")
             outputs["depth"], outputs["depth_alpha"] = render_depth(
@@ -133,7 +135,12 @@ class MetricModel(MyModel):
 
     def get_loss_dict(self, outputs, batch, metrics_dict=None):
         losses = super().get_loss_dict(outputs, batch, metrics_dict)
-        if self.training and self.config.depth_loss_weight:
+        if self.training:
+            if (
+                not math.isfinite(self.config.depth_loss_weight)
+                or self.config.depth_loss_weight <= 0
+            ):
+                raise ValueError("RGB-D supervision requires a positive depth loss weight")
             target = batch["depth_image"].to(outputs["depth"])
             error = depth_loss(outputs["depth"], target, outputs["depth_alpha"])
             losses["depth_loss"] = self.config.depth_loss_weight * error

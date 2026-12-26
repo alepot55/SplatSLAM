@@ -1,19 +1,21 @@
 # SplatSLAM
 
-## Metric RGB-D experiment in this fork
+## Online RGB-D mapping in this fork
 
-This branch adds `gaussian_splatting_slam_rgbd` alongside Alessandro Potenza's
-[original RGB method](https://github.com/alepot55/SplatSLAM). The
-[Docker launcher and TUM adapter](https://github.com/jagennath-hari/RGBD-3DGS-SLAM/blob/feat/splatslam-metric-rgbd/docker/README.md#splatslam-offline-baseline)
-prepare the seed cloud, train with supplied camera poses and evaluate a held-out
-view. Run `./scripts/start-splatslam.sh --mode rgbd` from that repository.
+This branch adds an [incremental mapper](gaussian_splatting_slam/online.py)
+to Alessandro Potenza's [SplatSLAM](https://github.com/alepot55/SplatSLAM).
+The [parent launcher](https://github.com/jagennath-hari/RGBD-3DGS-SLAM/blob/feat/splatslam-metric-rgbd/docker/README.md#online-splatslam)
+streams UniDepthV2 predictions and estimates poses from RGB tracks and
+predicted depth. Run `./scripts/start-splatslam.sh` from the parent checkout.
 
-The new method expects a full-resolution, rectified Nerfstudio scene with
-metric camera-to-world poses, a colored PLY and a `depth_file_path` per frame.
-Each depth file is an aligned H × W float32 NumPy array of camera-axis depth
-in metres. Nonpositive and nonfinite values are ignored. The default training
-loss adds 0.2 times the mean absolute depth error at pixels with at least 0.1
-accumulated opacity. The original video workflow below remains available.
+`OnlineMapper.update(camera, batch, iterations)` consumes one calibrated
+Nerfstudio camera, an H × W × 3 RGB8 tensor and aligned H × W × 1 float32
+camera-axis depth in metres on CUDA. The first frame initializes the map.
+Later frames add uncovered surfaces, retire low-opacity Gaussians and
+optimize the current and recent views with persistent Adam state. All
+updates require RGB and valid depth supervision. The parent supplies the
+poses and a bounded iteration budget. The original upstream video method
+below remains independently available.
 
 ## Original project
 
