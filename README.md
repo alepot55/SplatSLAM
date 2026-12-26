@@ -7,7 +7,16 @@ to Alessandro Potenza's [SplatSLAM](https://github.com/alepot55/SplatSLAM).
 The [parent launcher](https://github.com/jagennath-hari/RGBD-3DGS-SLAM/blob/feat/splatslam-metric-rgbd/docker/README.md#online-splatslam)
 streams UniDepthV2 depth and camera predictions. The
 [RGB-D raster tracker](gaussian_splatting_slam/raster_tracking.py)
-optimizes camera motion and exposure against a frozen Gaussian map. Run `./scripts/start-splatslam.sh` from the parent checkout.
+optimizes six camera motion parameters against a frozen Gaussian map.
+Run `./scripts/start-splatslam.sh` from the parent checkout.
+
+Add `--profile monogs` to test the [MonoGS](https://github.com/muskie82/MonoGS)
+RGB-D tracking and mapping design with this fork's renderer. It uses full
+resolution tracking, [gradient masks](gaussian_splatting_slam/tracking_loss.py),
+camera-frame pose increments and an eight-keyframe window. The parent
+supplies fixed intrinsics estimated from the first five images. Both
+profiles keep accepted poses fixed and omit exposure compensation and
+bundle adjustment.
 
 The parent Docker builder compiles the [tracking CUDA extension](gaussian_splatting_slam/cuda/tracking.cu)
 for its pinned PyTorch and gsplat versions. It composites RGB and axial depth
