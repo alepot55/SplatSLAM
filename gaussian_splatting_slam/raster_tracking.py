@@ -1,4 +1,4 @@
-"""Direct RGB-D pose optimization against a frozen map with legacy gsplat."""
+"""Direct RGB-D pose optimization using gsplat projection and a frozen map."""
 
 import math
 
@@ -12,19 +12,42 @@ from nerfstudio.models.splatfacto import projection_matrix
 from .tracking_raster import rasterize
 
 
-def _symmetric_conic_grad(grad):
-    result = grad.clone()
-    result[:, 1].mul_(0.5)
-    return result
+class _ProjectionGrad(torch.autograd.Function):
+    """Adapt the backward pass of gsplat 0.1.3 to the pinhole projection."""
+
+    @staticmethod
+    def forward(ctx, xy, z, conics, principal):
+        ctx.save_for_backward(xy, z, principal)
+        return xy, z, conics
+
+    @staticmethod
+    def backward(ctx, grad_xy, grad_z, grad_conics):
+        xy, z, principal = ctx.saved_tensors
+        # project_pix_vjp omits the homogeneous denominator's contribution.
+        # For xy = f * XY / (Z + eps) + principal, route it through Z.
+        grad_z = grad_z - ((xy - principal) * grad_xy).sum(-1) / (z + 1e-6)
+        # gsplat expands the conic VJP into a symmetric 2x2 matrix.
+        conics = grad_conics.clone()
+        conics[:, 1].mul_(0.5)
+        return grad_xy, grad_z, conics, None
 
 
-def rotate_quats(q, quats):
-    """Left multiply a batch of wxyz orientations by a unit quaternion."""
-    a, b = q[:1], q[1:].expand_as(quats[:, 1:])
-    c, d = quats[:, :1], quats[:, 1:]
-    return torch.cat(
-        (a * c - (b * d).sum(1, keepdim=True), a * d + c * b + torch.cross(b, d, dim=1)), 1
-    )
+class _PoseTransform(torch.autograd.Function):
+    """Move the frozen map by the inverse camera motion. Only delta is trainable."""
+
+    @staticmethod
+    def forward(ctx, means, quats, delta):
+        import _splatslam_rgbd as cuda
+
+        xyz, rotated = cuda.pose_forward(means, quats, delta)
+        ctx.save_for_backward(xyz, rotated, delta)
+        return xyz, rotated
+
+    @staticmethod
+    def backward(ctx, grad_xyz, grad_rotated):
+        import _splatslam_rgbd as cuda
+
+        return None, None, cuda.pose_backward(*ctx.saved_tensors, grad_xyz, grad_rotated)
 
 
 class FrozenMap:
@@ -55,6 +78,7 @@ class FrozenMap:
         ).clamp_min(0)
         self.h, self.w = height // downsample, width // downsample
         fx, fy, cx, cy = [float(x) / downsample for x in intrinsics]
+        self.principal = pose.new_tensor([cx - 0.5, cy - 0.5])
         # Means have already been translated to the initial camera center.
         view = torch.eye(4, device=pose.device)
         view[:3, :3] = pose[:3, :3].T
@@ -79,16 +103,11 @@ class FrozenMap:
 
     def render(self, delta):
         # Delta is a local world-axis rotation vector plus translation in metres.
-        q = F.normalize(torch.cat((delta.new_ones(1), delta[:3] * 0.5)), dim=0)
-        rotation = quat_to_rotmat(q[None])[0]
-        xyz = self.means @ rotation.T + delta[3:]
+        xyz, rotated = _PoseTransform.apply(self.means, self.quats, delta)
         xy, z, radii, conics, hits, _ = project_gaussians(
-            xyz, self.scales, 1, rotate_quats(q, self.quats), *self.projection
+            xyz, self.scales, 1, rotated, *self.projection
         )
-        if conics.requires_grad:
-            # gsplat 0.1.3 expands the conic VJP to a symmetric 2x2
-            # matrix, so each off-diagonal gets half the scalar derivative.
-            conics.register_hook(_symmetric_conic_grad)
+        xy, z, conics = _ProjectionGrad.apply(xy, z, conics, self.principal)
         # Rasterize z as a feature to differentiate axial depth as well as screen motion.
         features = torch.cat((self.colors, z[:, None]), dim=1)
         # Exactly coplanar splats have no unique visibility order. Keep each

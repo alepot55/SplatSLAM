@@ -271,9 +271,125 @@ std::vector<Tensor> backward(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {dxy, dc, df};
 }
+
+// q = normalize([1, delta[:3]/2]). The map's quaternions are unit wxyz.
+__global__ void transform_pose(int n, const float3 *means, const float4 *quats,
+                               const float *d, float3 *xyz, float4 *rotated) {
+    const int i = blockIdx.x * threads + threadIdx.x;
+    if (i >= n) return;
+    const float x = 0.5f * d[0], y = 0.5f * d[1], z = 0.5f * d[2];
+    const float s = rsqrtf(1.f + x*x + y*y + z*z);
+    const float3 p = means[i];
+    const float3 t = {y*p.z - z*p.y, z*p.x - x*p.z, x*p.y - y*p.x};
+    const float k = 2.f * s * s;
+    // R p = p + 2 s^2 (a x p + a x (a x p)), a = (x,y,z).
+    xyz[i] = {p.x + k*(t.x + y*t.z - z*t.y) + d[3],
+              p.y + k*(t.y + z*t.x - x*t.z) + d[4],
+              p.z + k*(t.z + x*t.y - y*t.x) + d[5]};
+    const float4 b = quats[i];
+    rotated[i] = {s*(b.x - x*b.y - y*b.z - z*b.w),
+                  s*(b.y + x*b.x + y*b.w - z*b.z),
+                  s*(b.z + y*b.x + z*b.y - x*b.w),
+                  s*(b.w + z*b.x + x*b.z - y*b.y)};
+}
+
+__global__ void transform_pose_vjp(int n, const float3 *xyz, const float4 *rotated,
+                                   const float *d, const float3 *gxyz, const float4 *grot,
+                                   float *partials) {
+    constexpr int warps = threads / 32;
+    __shared__ float sums[6][warps];
+    const int i = blockIdx.x * threads + threadIdx.x;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    float v[6] = {};
+    if (i < n) {
+        const float3 r = xyz[i], g = gxyz[i];
+        const float3 p = {r.x - d[3], r.y - d[4], r.z - d[5]};
+        const float4 q = rotated[i], h = grot[i];
+        // Left rotation derivative p x g + (w h_u - h_w u + u x h_u)/2.
+        v[0] = p.y*g.z - p.z*g.y + 0.5f*(q.x*h.y - h.x*q.y + q.z*h.w - q.w*h.z);
+        v[1] = p.z*g.x - p.x*g.z + 0.5f*(q.x*h.z - h.x*q.z + q.w*h.y - q.y*h.w);
+        v[2] = p.x*g.y - p.y*g.x + 0.5f*(q.x*h.w - h.x*q.w + q.y*h.z - q.z*h.y);
+        v[3] = g.x;
+        v[4] = g.y;
+        v[5] = g.z;
+    }
+    #pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        const float sum = warp_sum(v[j]);
+        if (lane == 0) sums[j][warp] = sum;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        #pragma unroll
+        for (int j = 0; j < 6; ++j)
+            v[j] = warp_sum(lane < warps ? sums[j][lane] : 0.f);
+        if (lane == 0) {
+            // Convert the block's rotation gradient T to (T + T x a)/(1 + a.a).
+            const float x = 0.5f*d[0], y = 0.5f*d[1], z = 0.5f*d[2];
+            const float k = 1.f / (1.f + x*x + y*y + z*z);
+            float *out = partials + blockIdx.x * 6;
+            out[0] = k*(v[0] + v[1]*z - v[2]*y);
+            out[1] = k*(v[1] + v[2]*x - v[0]*z);
+            out[2] = k*(v[2] + v[0]*y - v[1]*x);
+            out[3] = v[3];
+            out[4] = v[4];
+            out[5] = v[5];
+        }
+    }
+}
+
+int check_pose(const Tensor &xyz, const Tensor &quats, const Tensor &delta) {
+    check(xyz, xyz, at::kFloat);
+    check(quats, xyz, at::kFloat, 16);
+    check(delta, xyz, at::kFloat);
+    TORCH_CHECK(xyz.dim() == 2 && xyz.size(1) == 3 && xyz.size(0) <= INT_MAX &&
+                quats.dim() == 2 && quats.size(1) == 4 && quats.size(0) == xyz.size(0) &&
+                delta.dim() == 1 && delta.size(0) == 6, "Expected Nx3 means, Nx4 quaternions and 6D delta");
+    return static_cast<int>(xyz.size(0));
+}
+
+std::vector<Tensor> pose_forward(const Tensor &means, const Tensor &quats, const Tensor &delta) {
+    const int n = check_pose(means, quats, delta);
+    c10::cuda::CUDAGuard guard(means.device());
+    auto xyz = at::empty_like(means);
+    auto rotated = at::empty_like(quats);
+    if (n) {
+        transform_pose<<<1 + (n - 1) / threads, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+            n, reinterpret_cast<const float3 *>(means.data_ptr<float>()),
+            reinterpret_cast<const float4 *>(quats.data_ptr<float>()), delta.data_ptr<float>(),
+            reinterpret_cast<float3 *>(xyz.data_ptr<float>()),
+            reinterpret_cast<float4 *>(rotated.data_ptr<float>()));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {xyz, rotated};
+}
+
+Tensor pose_backward(const Tensor &xyz, const Tensor &rotated, const Tensor &delta,
+                     Tensor grad_xyz, Tensor grad_rotated) {
+    const int n = check_pose(xyz, rotated, delta);
+    c10::cuda::CUDAGuard guard(xyz.device());
+    grad_xyz = grad_xyz.contiguous();
+    grad_rotated = grad_rotated.contiguous();
+    check(grad_xyz, xyz, at::kFloat);
+    check(grad_rotated, xyz, at::kFloat, 16);
+    TORCH_CHECK(grad_xyz.sizes() == xyz.sizes() && grad_rotated.sizes() == rotated.sizes(),
+                "Invalid pose output gradients");
+    if (!n) return at::zeros_like(delta);
+    const int blocks = 1 + (n - 1) / threads;
+    auto partials = at::empty({blocks, 6}, xyz.options());
+    transform_pose_vjp<<<blocks, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        n, reinterpret_cast<const float3 *>(xyz.data_ptr<float>()),
+        reinterpret_cast<const float4 *>(rotated.data_ptr<float>()), delta.data_ptr<float>(),
+        reinterpret_cast<const float3 *>(grad_xyz.data_ptr<float>()),
+        reinterpret_cast<const float4 *>(grad_rotated.data_ptr<float>()), partials.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return partials.sum(0);
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("forward", &forward);
     m.def("backward", &backward);
+    m.def("pose_forward", &pose_forward);
+    m.def("pose_backward", &pose_backward);
 }

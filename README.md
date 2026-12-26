@@ -17,9 +17,12 @@ environment with NVCC and Ninja, run the following once in the tracking
 process from this checkout before calling `track`.
 
 ```python
+import sys
 from torch.utils.cpp_extension import load
 
-load("_splatslam_rgbd", ["gaussian_splatting_slam/cuda/tracking.cu"], extra_cuda_cflags=["-O3"])
+sys.modules["_splatslam_rgbd"] = load(
+    "_splatslam_rgbd", ["gaussian_splatting_slam/cuda/tracking.cu"], extra_cuda_cflags=["-O3"]
+)
 ```
 
 `OnlineMapper.update(camera, batch, iterations)` consumes one estimated
