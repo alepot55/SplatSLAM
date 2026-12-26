@@ -5,16 +5,18 @@
 This branch adds an [incremental mapper](gaussian_splatting_slam/online.py)
 to Alessandro Potenza's [SplatSLAM](https://github.com/alepot55/SplatSLAM).
 The [parent launcher](https://github.com/jagennath-hari/RGBD-3DGS-SLAM/blob/feat/splatslam-metric-rgbd/docker/README.md#online-splatslam)
-streams UniDepthV2 predictions and estimates poses from RGB tracks and
-predicted depth. Run `./scripts/start-splatslam.sh` from the parent checkout.
+streams UniDepthV2 depth and camera predictions. The
+[RGB-D raster tracker](gaussian_splatting_slam/raster_tracking.py)
+optimizes camera motion and exposure against a frozen Gaussian map. Run `./scripts/start-splatslam.sh` from the parent checkout.
 
-`OnlineMapper.update(camera, batch, iterations)` consumes one calibrated
+`OnlineMapper.update(camera, batch, iterations)` consumes one estimated
 Nerfstudio camera, an H × W × 3 RGB8 tensor and aligned H × W × 1 float32
 camera-axis depth in metres on CUDA. The first frame initializes the map.
 Later frames add uncovered surfaces, retire low-opacity Gaussians and
 optimize the current and recent views with persistent Adam state. All
 updates require RGB and valid depth supervision. The parent supplies the
-poses and a bounded iteration budget. The original upstream video method
+estimated intrinsics and per-frame iteration budgets. The mapper also prunes
+poorly supported Gaussians that repeatedly contradict visible depth. The original upstream video method
 below remains independently available.
 
 ## Original project

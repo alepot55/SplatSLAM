@@ -52,14 +52,32 @@ def resize_map(model, optimizer, keep, additions):
         group["params"] = [new]
 
 
+@torch.no_grad()
+def observation_masks(means, camera, batch):
+    """Count support and free-space contradictions without punishing occlusion."""
+    pose = camera.camera_to_worlds[0]
+    xyz = (means - pose[:, 3]) @ pose[:, :3] * means.new_tensor([1, -1, -1])
+    x, y, z = xyz.unbind(1)
+    u = (camera.fx.flatten()[0] * x / z + camera.cx.flatten()[0]).floor().long()
+    v = (camera.fy.flatten()[0] * y / z + camera.cy.flatten()[0]).floor().long()
+    depth = batch["depth_image"][..., 0]
+    h, w = depth.shape
+    inside = (z > 0) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    observed = depth[v.clamp(0, h - 1), u.clamp(0, w - 1)]
+    valid = inside & torch.isfinite(observed) & (observed > 0)
+    tolerance = 0.15 * observed + 0.05
+    return valid & ((z - observed).abs() <= tolerance), valid & (z < observed - tolerance)
+
+
 class OnlineMapper:
-    """Consume one calibrated camera and one RGB-D batch at a time."""
+    """Consume one estimated camera and one RGB-D batch at a time."""
 
     def __init__(self, window=5, max_points=60000):
         self.window = deque(maxlen=window)
         self.max_points = max_points
         self.step = 0
         self.model = None
+        self.support = self.conflicts = None
         self.config = deepcopy(MetricMethod.config)
         if window < 1 or max_points < 100:
             raise ValueError("Expected a positive window and capacity for at least 100 Gaussians")
@@ -74,7 +92,7 @@ class OnlineMapper:
             device="cuda",
             seed_points=(points.cpu(), colors.cpu()),
         ).cuda()
-        # Odometry supplies poses. The original tracker's single offset stays zero.
+        # The separate raster tracker supplies poses. The original tracker's single offset stays zero.
         self.model.tracker.pose_adjustment.requires_grad_(False)
         groups = []
         for key, (param,) in self.model.get_gaussian_param_groups().items():
@@ -89,7 +107,13 @@ class OnlineMapper:
         points, colors, scales = candidates(camera, batch, rendered)
         count = 0
         if self.model is not None:
-            keep = self.model.opacities.sigmoid().flatten() >= 0.01
+            supported, conflict = observation_masks(self.model.means, camera, batch)
+            self.support += supported.int()
+            self.conflicts += conflict.int()
+            unsupported = (self.conflicts >= 3) & (self.support < 2)
+            opaque = self.model.opacities.sigmoid().flatten() >= 0.01
+            keep = opaque & ~unsupported
+            self.unsupported_pruned = int((opaque & unsupported).sum())
             count = int(keep.sum())
             if count < 100:
                 raise RuntimeError("Too few surviving Gaussians to continue mapping")
@@ -107,9 +131,14 @@ class OnlineMapper:
         n = len(points)
         if self.model is None:
             self.initialize(points, colors)
+            self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
+            self.conflicts = torch.zeros_like(self.support)
+            self.unsupported_pruned = 0
             return n, 0
         removed = self.model.num_points - count
         if n or removed:
+            self.support = torch.cat((self.support[keep], self.support.new_zeros(n)))
+            self.conflicts = torch.cat((self.conflicts[keep], self.conflicts.new_zeros(n)))
             quats = points.new_zeros(n, 4)
             quats[:, 0] = 1
             resize_map(
@@ -153,6 +182,7 @@ class OnlineMapper:
             step=self.step,
             added=added,
             removed=removed,
+            unsupported_pruned=self.unsupported_pruned,
             gaussians=self.model.num_points,
             window=len(self.window),
             rgb_loss=losses["main_loss"].item(),
