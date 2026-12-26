@@ -33,6 +33,11 @@ class FrozenMap:
         self.pose = pose
         self.center = pose[:3, 3]
         self.means = model.means.detach() - self.center
+        # Calculate order groups before projection. Culled points can share a
+        # zero sentinel depth even if they lie on entirely different surfaces.
+        initial_z = self.means @ pose[:3, 2]
+        unique, self.order_groups = torch.unique(initial_z, return_inverse=True)
+        self.group_count = len(unique)
         self.quats = F.normalize(model.quats.detach())
         self.scales = model.scales.exp()
         self.opacity = model.opacities.sigmoid()
@@ -77,9 +82,19 @@ class FrozenMap:
             raise RuntimeError("Tracking lost all projected Gaussians")
         # Rasterize z as a feature to differentiate axial depth as well as screen motion.
         features = torch.cat((self.colors, z[:, None]), dim=1)
+        # Exactly coplanar splats have no unique visibility order. Keep each
+        # initial tie group together for this local solve only. The feature
+        # above always uses the actual, differentiable camera-axis depth.
+        sort_depth = z
+        if self.group_count < len(z):
+            with torch.no_grad():
+                full_z = xyz @ self.pose[:3, 2]
+                order = z.new_zeros(self.group_count)
+                order.scatter_reduce_(0, self.order_groups, full_z, "mean", include_self=False)
+                sort_depth = order[self.order_groups]
         image, alpha = rasterize_gaussians(
             xy,
-            z,
+            sort_depth,
             radii,
             conics,
             hits,
