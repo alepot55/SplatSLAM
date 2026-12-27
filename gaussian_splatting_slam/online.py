@@ -106,7 +106,7 @@ class OnlineMapper:
         window=5,
         max_points=60000,
         *,
-        monogs=False,
+        keyframe_mode=False,
         keyframe_steps=0,
         joint_window=False,
         seed_spacing=8,
@@ -118,25 +118,27 @@ class OnlineMapper:
         near_plane=0.01,
         exposure=False,
         local_ba=False,
-        monogs_native=False,
+        rgbd_preset=False,
     ):
-        if keyframe_steps < 0 or (keyframe_steps and not monogs):
-            raise ValueError("Extra keyframe steps require MonoGS mapping and must be nonnegative")
-        if joint_window and not monogs:
-            raise ValueError("Joint window mapping requires MonoGS keyframes")
-        if rotation_keyframes and not monogs:
+        if keyframe_steps < 0 or (keyframe_steps and not keyframe_mode):
+            raise ValueError(
+                "Extra keyframe steps require keyframe mapping and must be nonnegative"
+            )
+        if joint_window and not keyframe_mode:
+            raise ValueError("Joint window mapping requires keyframe mode")
+        if rotation_keyframes and not keyframe_mode:
             raise ValueError("Rotation keyframes require a keyframe profile")
-        if not monogs and any((adaptive_seeds, densify, raster_overlap, scheduled_pruning)):
+        if not keyframe_mode and any((adaptive_seeds, densify, raster_overlap, scheduled_pruning)):
             raise ValueError("Density and overlap options require a keyframe profile")
-        if (exposure or local_ba or monogs_native) and not joint_window:
+        if (exposure or local_ba or rgbd_preset) and not joint_window:
             raise ValueError("Camera adjustment requires joint window mapping")
-        if monogs_native and not all(
+        if rgbd_preset and not all(
             (exposure, local_ba, densify, adaptive_seeds, scheduled_pruning, raster_overlap)
         ):
-            raise ValueError("Incomplete MonoGS RGB-D preset")
+            raise ValueError("Incomplete SplatSLAM RGB-D preset")
         self.exposure = exposure
         self.local_ba = local_ba
-        self.monogs_native = monogs_native
+        self.rgbd_preset = rgbd_preset
         self.adjustment = None
         self.adaptive_seeds = adaptive_seeds
         self.densify = densify
@@ -149,9 +151,9 @@ class OnlineMapper:
             raise ValueError("Gaussian seed spacing must be a positive integer")
         self.seed_spacing = seed_spacing
         self.joint_window = joint_window
-        self.monogs = monogs
+        self.keyframe_mode = keyframe_mode
         self.keyframe_steps = keyframe_steps
-        self.window = deque(maxlen=8 if monogs else window)
+        self.window = deque(maxlen=8 if keyframe_mode else window)
         self.keyframes = 0
         self.frames_since_keyframe = 0
         self.history = []
@@ -160,7 +162,7 @@ class OnlineMapper:
         self.model = None
         self.support = self.conflicts = None
         self.config = deepcopy(MetricMethod.config)
-        if monogs:
+        if keyframe_mode:
             self.config.pipeline.model.background_color = "black"
             self.config.pipeline.model.depth_loss_weight = 0.1
         if window < 1 or max_points < 100:
@@ -183,20 +185,20 @@ class OnlineMapper:
             name = next(n for n, p in self.model.named_parameters() if p is param)
             cfg = self.config.optimizers[key]["optimizer"]
             groups.append(dict(name=name, params=[param], lr=cfg.lr, eps=cfg.eps))
-            if self.monogs and name == "scales":
+            if self.keyframe_mode and name == "scales":
                 groups[-1]["lr"] = 0.006
         self.optimizer = torch.optim.Adam(groups)
 
     @torch.no_grad()
     def extend(self, camera, batch):
-        if self.monogs_native:
+        if self.rgbd_preset:
             points, colors, scales = keyframe_seeds(camera, batch, self.model is None)
         else:
             rendered = None if self.model is None else self.model.eval()(camera)
             points, colors, scales = candidates(camera, batch, rendered, stride=self.seed_spacing)
         count = 0
         if self.model is not None:
-            if self.monogs_native:
+            if self.rgbd_preset:
                 keep = torch.ones_like(self.support, dtype=torch.bool)
             else:
                 supported, conflict = observation_masks(self.model.means, camera, batch)
@@ -225,7 +227,7 @@ class OnlineMapper:
             scales = adaptive_scales(points, batch["depth_image"], scales)
         if self.model is None:
             self.initialize(points, colors)
-            if self.monogs_native:
+            if self.rgbd_preset:
                 self.model.opacities.zero_()
                 self.model.quats.zero_()
                 self.model.quats[:, 0] = 1
@@ -234,7 +236,7 @@ class OnlineMapper:
             if self.densify or self.scheduled_pruning:
                 self.model.collect_screen_gradients = self.densify
                 self.density = DensityControl(
-                    points, self.densify, self.scheduled_pruning, native=self.monogs_native
+                    points, self.densify, self.scheduled_pruning, native=self.rgbd_preset
                 )
             self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
             self.conflicts = torch.zeros_like(self.support)
@@ -253,7 +255,7 @@ class OnlineMapper:
                     "features_dc": RGB2SH(colors.float() / 255),
                     "features_rest": points.new_zeros(n, *self.model.features_rest.shape[1:]),
                     "opacities": torch.logit(
-                        points.new_full((n, 1), 0.5 if self.monogs_native else 0.1)
+                        points.new_full((n, 1), 0.5 if self.rgbd_preset else 0.1)
                     ),
                 },
             )
@@ -293,7 +295,7 @@ class OnlineMapper:
                 depth = batch["depth_image"]
                 median = (
                     batch["rendered_median_m"]
-                    if self.monogs_native
+                    if self.rgbd_preset
                     else depth[torch.isfinite(depth) & (depth > 0)].median()
                 )
                 center = camera.camera_to_worlds[0, :, 3]
@@ -340,7 +342,7 @@ class OnlineMapper:
 
         old = self.window[index]
         del self.window[index]
-        if self.monogs_native:
+        if self.rgbd_preset:
             # Sample from every past keyframe without parking the entire video on the GPU.
             view, sample = old
             self.history.append(
@@ -385,7 +387,7 @@ class OnlineMapper:
         # two distinct evicted views for each optimizer step.
         yield from reversed(self.window)
         for view, sample in random.sample(self.history, min(2, len(self.history))):
-            if self.monogs_native:
+            if self.rgbd_preset:
                 device = self.model.means.device
                 sample = dict(
                     sample,
@@ -404,7 +406,7 @@ class OnlineMapper:
         photo = geometry = 0
         for count, (view, sample) in enumerate(views, 1):
             depth_xy = None
-            if self.monogs_native:
+            if self.rgbd_preset:
                 pose = self.adjustment.poses.get(sample["frame_index"]) if self.adjustment else None
                 rgb, z = render_joint(self.model, view, pose, self.near_plane)
                 losses = rgbd_losses(rgb, z, sample)
@@ -436,7 +438,7 @@ class OnlineMapper:
             raise ValueError("Every mapping frame requires at least one RGB-D update")
         initial = self.model is None
         adjustment = None
-        if self.exposure or self.local_ba or self.monogs_native:
+        if self.exposure or self.local_ba or self.rgbd_preset:
             # Keep refinement state private to each view even if the caller
             # reuses its input dictionary on subsequent frames.
             batch = dict(batch)
@@ -449,7 +451,7 @@ class OnlineMapper:
             else:
                 batch.pop("exposure", None)
         cloned = split = pruned = reset = 0
-        if self.monogs_native:
+        if self.rgbd_preset:
             # Compute overlap before inserting points. Every visibility mask
             # must refer to the same rows as the map used during tracking.
             keyframe = self._select_keyframe(camera, batch)
@@ -458,15 +460,15 @@ class OnlineMapper:
                 self.density.stats[:, :3].zero_()
         else:
             added, removed = self.extend(camera, batch)
-        if self.monogs:
+        if self.keyframe_mode:
             # Keep the checkpoint layout compatible with Splatfacto while
             # reproducing view-independent colour (zero higher SH orders).
             self.model.features_rest.requires_grad_(False)
-            if not self.monogs_native:
+            if not self.rgbd_preset:
                 keyframe = self._select_keyframe(camera, batch)
             if keyframe and self.keyframes > 1:
                 iterations += self.keyframe_steps
-            joint = self.joint_window and (keyframe or self.monogs_native) and self.keyframes > 1
+            joint = self.joint_window and (keyframe or self.rgbd_preset) and self.keyframes > 1
             if joint and (self.local_ba or self.exposure):
                 if keyframe:
                     self.adjustment = WindowAdjustment(self.window, self.local_ba, self.exposure)
@@ -477,17 +479,17 @@ class OnlineMapper:
             self.window.append((camera, batch))
         self.model.train()
         rendered = 0
-        bootstrap = self.monogs_native and initial
+        bootstrap = self.rgbd_preset and initial
         for i in range(iterations):
             self.model.step_cb(self.step)
             self.optimizer.zero_grad(set_to_none=True)
-            if self.monogs:
+            if self.keyframe_mode:
                 for group in self.optimizer.param_groups:
                     if group["name"] == "means":
                         group["lr"] = (
                             0.00096 if bootstrap else 0.00096 * 0.01 ** min(self.step / 30000, 1.0)
                         )
-                replay = joint or (self.monogs_native and not initial)
+                replay = joint or (self.rgbd_preset and not initial)
                 selected = self._window_views() if replay else (next(views),)
                 losses, count = self._backward_views(selected, bootstrap=bootstrap)
                 rendered += count
@@ -505,14 +507,12 @@ class OnlineMapper:
                     raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
                 loss.backward()
             if adjustment is not None:
-                adjustment.step(self.model, self.near_plane, joint_render=self.monogs_native)
-            if not self.monogs_native:
+                adjustment.step(self.model, self.near_plane, joint_render=self.rgbd_preset)
+            if not self.rgbd_preset:
                 self.optimizer.step()
             self.step += 1
             if self.density is not None:
-                due = (
-                    self.step % 100 == int(self.monogs_native) if initial else self.step % 150 == 50
-                )
+                due = self.step % 100 == int(self.rgbd_preset) if initial else self.step % 150 == 50
                 if due:
                     keep, extra, nc, ns, deletions = self.density.plan(
                         self.model,
@@ -522,7 +522,7 @@ class OnlineMapper:
                         self.support,
                         self.conflicts,
                     )
-                    if self.monogs_native or nc or ns or deletions:
+                    if self.rgbd_preset or nc or ns or deletions:
                         self._resize(keep, extra)
                         added += nc + 2 * ns
                         removed += ns + deletions
@@ -532,7 +532,7 @@ class OnlineMapper:
                 reset += self.density.reset(
                     self.model, self.optimizer, self.step, initial, self.support, self.conflicts
                 )
-            if self.monogs_native:
+            if self.rgbd_preset:
                 # The original mapper replaces densified tensors before Adam,
                 # so a new row cannot receive a gradient computed for its parent.
                 self.optimizer.step()
@@ -548,14 +548,14 @@ class OnlineMapper:
         )
         if self.density is not None:
             stats.update(cloned=cloned, split=split, density_pruned=pruned, opacity_reset=reset)
-        if self.monogs:
+        if self.keyframe_mode:
             stats.update(
                 keyframe=keyframe,
                 keyframes=self.keyframes,
                 mapping_iterations=iterations,
                 mapping_views=rendered,
             )
-        if self.local_ba or self.exposure or self.monogs_native:
+        if self.local_ba or self.exposure or self.rgbd_preset:
             stats["active_keyframes"] = [s["frame_index"] for _, s in reversed(self.window)]
         if adjustment is not None:
             stats["keyframe_updates"] = adjustment.finish()

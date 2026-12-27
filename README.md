@@ -8,20 +8,21 @@ The [parent launcher](https://github.com/jagennath-hari/RGBD-3DGS-SLAM/blob/feat
 streams UniDepthV2 depth and camera predictions. The
 [RGB-D raster tracker](gaussian_splatting_slam/raster_tracking.py)
 optimizes six camera motion parameters against a frozen Gaussian map.
-Run `./scripts/start-splatslam.sh` from the parent checkout.
+Run `./scripts/start-splatslam.sh` from the parent checkout. The default
+profile remains `splatslam`. All profiles run independently of MonoGS.
 
-Add `--profile monogs-window` to test the [MonoGS](https://github.com/muskie82/MonoGS)
+Add `--profile splatslam-window` to test the [MonoGS](https://github.com/muskie82/MonoGS)
 RGB-D tracking and mapping design with this fork's renderer. It uses full
 resolution tracking, [gradient masks](gaussian_splatting_slam/tracking_loss.py),
 camera-frame pose increments and an eight-keyframe window. Each update on
 a new keyframe accumulates gradients across active views and up to two
-older views before stepping the Gaussian optimizer. Use `--profile monogs`
-to replay one view per step. The parent supplies fixed intrinsics estimated
-from the first five images. These two profiles keep accepted poses and
-exposure fixed by default. The joint window also accepts `--local-ba`
-and `--exposure` independently.
+older views before stepping the Gaussian optimizer. Use
+`--profile splatslam-keyframes` to replay one view per step. The parent
+estimates fixed intrinsics from the first five images. These two profiles
+keep accepted poses and exposure fixed by default. The joint window
+also accepts `--local-ba` and `--exposure` independently.
 
-Use `./scripts/start-splatslam.sh --profile monogs-native` from the
+Use `./scripts/start-splatslam.sh --profile splatslam-rgbd` from the
 parent checkout to enable both camera optimizations alongside
 keyframe-only insertion, raster visibility and MonoGS-style density
 control. The [window optimizer](gaussian_splatting_slam/window_adjustment.py)
@@ -29,8 +30,8 @@ anchors the first view, refines three recent poses and fits log gain and
 bias for active keyframes. The [comparison](https://github.com/jagennath-hari/RGBD-3DGS-SLAM/blob/feat/splatslam-metric-rgbd/docs/monogs-native.md)
 explains the scheduling and renderer differences.
 
-For either keyframe profile, `--near-plane 0.2` selects a 20 cm tracking
-cutoff and `--stable-projection` differentiates the same clamped
+In `splatslam-window` and `splatslam-keyframes`, `--near-plane 0.2` selects
+a 20 cm tracking cutoff and `--stable-projection` differentiates the same clamped
 covariance projection used in the forward pass. The parent also exposes
 `--adaptive-seeds`, `--densify`, `--raster-overlap` and `--scheduled-pruning`.
 The [density controller](gaussian_splatting_slam/refinement.py) uses

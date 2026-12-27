@@ -275,7 +275,7 @@ def motion_penalty(rotation, translation, weight):
     return 0.5 * weight * (offset @ offset), weight * offset
 
 
-def track_monogs(
+def track_keyframe_rgbd(
     model,
     initial_pose,
     intrinsics,
@@ -286,7 +286,7 @@ def track_monogs(
     near_plane=0.01,
     stable_projection=False,
     exposure=False,
-    monogs_native=False,
+    rgbd_preset=False,
 ):
     """Optimize pose and optional per-frame exposure against a frozen RGB-D map."""
     from .tracking_loss import TrackingLoss
@@ -344,11 +344,11 @@ def track_monogs(
             start = score
         # MonoGS returns the last iterate. Legacy profiles retain the lowest
         # supported loss, always taking pose and exposure from the same step.
-        if monogs_native or score < accepted_score:
+        if rgbd_preset or score < accepted_score:
             accepted_score, coverage = score, mass
             accepted_rotation, accepted_translation = rotation, translation
             accepted_affine = affine.copy()
-            if monogs_native:
+            if rgbd_preset:
                 rendered_z, rendered_alpha = z.detach(), alpha.detach()
         if final:
             break
@@ -388,7 +388,7 @@ def track_monogs(
     )
     if exposure:
         stats["exposure"] = accepted_affine.tolist()
-    if monogs_native:
+    if rgbd_preset:
         valid = (rendered_z > 0) & torch.isfinite(rendered_z) & (rendered_alpha > 0.95)
         depths = rendered_z[valid]
         if not depths.numel():
