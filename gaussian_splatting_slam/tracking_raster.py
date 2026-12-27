@@ -4,24 +4,73 @@ import torch
 from gsplat.utils import compute_cumulative_intersects, map_gaussian_to_intersects
 
 
+def _bins(xy, sort_depth, radii, hits, height, width):
+    nx, ny = (width + 15) // 16, (height + 15) // 16
+    count, offsets = compute_cumulative_intersects(hits) if len(hits) else (0, None)
+    if count:
+        keys, ids = map_gaussian_to_intersects(
+            len(xy), count, xy, sort_depth, radii, offsets, (nx, ny, 1)
+        )
+        keys, permutation = torch.sort(keys.view(-1), stable=True)
+        ids = ids.view(-1).gather(0, permutation)
+        # Index ALL image tiles, including empty tiles and a singleton at
+        # the end. The high 32 bits of each key contain the tile index.
+        edges = torch.arange(nx * ny + 1, device=xy.device, dtype=torch.int64) << 32
+        bounds = torch.searchsorted(keys, edges, out_int32=True)
+        bins = torch.stack((bounds[:-1], bounds[1:]), dim=1)
+        return ids, bins
+    return None, None
+
+
+@torch.no_grad()
+def raster_visibility(model, camera, near_plane):
+    """Boolean contribution per splat before the pixel becomes half opaque."""
+    from gsplat.project_gaussians import project_gaussians
+    from nerfstudio.models.splatfacto import projection_matrix
+    import math
+    import _splatslam_rgbd as cuda
+
+    xyz = model.means
+    c2w = camera.camera_to_worlds[0]
+    h, w = int(camera.height.item()), int(camera.width.item())
+    fx, fy = camera.fx.item(), camera.fy.item()
+    view = torch.eye(4, device=xyz.device)
+    view[:3, :3] = (c2w[:, :3] * xyz.new_tensor([1, -1, -1])).T
+    view[:3, 3] = -view[:3, :3] @ c2w[:, 3]
+    proj = projection_matrix(
+        0.001, 1000, 2 * math.atan(w / (2 * fx)), 2 * math.atan(h / (2 * fy)), xyz.device
+    )
+    xy, z, radii, conics, hits, _ = project_gaussians(
+        xyz,
+        model.scales.exp(),
+        1,
+        torch.nn.functional.normalize(model.quats),
+        view[:3],
+        proj @ view,
+        fx,
+        fy,
+        camera.cx.item(),
+        camera.cy.item(),
+        h,
+        w,
+        ((w + 15) // 16, (h + 15) // 16, 1),
+        clip_thresh=near_plane,
+    )
+    ids, bins = _bins(xy, z, radii, hits, h, w)
+    if ids is None:
+        return xyz.new_zeros(len(xyz), dtype=torch.bool)
+    return cuda.visibility(
+        h, w, ids, bins, xy, conics, xyz.new_zeros(len(xyz), 4), model.opacities.sigmoid()
+    ).bool()
+
+
 class _TrackingRaster(torch.autograd.Function):
     @staticmethod
     def forward(ctx, xy, sort_depth, radii, conics, hits, features, opacity, height, width):
         import _splatslam_rgbd as cuda
 
-        nx, ny = (width + 15) // 16, (height + 15) // 16
-        count, offsets = compute_cumulative_intersects(hits) if len(hits) else (0, None)
-        if count:
-            keys, ids = map_gaussian_to_intersects(
-                len(xy), count, xy, sort_depth, radii, offsets, (nx, ny, 1)
-            )
-            keys, permutation = torch.sort(keys.view(-1), stable=True)
-            ids = ids.view(-1).gather(0, permutation)
-            # Index ALL image tiles, including empty tiles and a singleton at
-            # the end. The high 32 bits of each key contain the tile index.
-            edges = torch.arange(nx * ny + 1, device=xy.device, dtype=torch.int64) << 32
-            bounds = torch.searchsorted(keys, edges, out_int32=True)
-            bins = torch.stack((bounds[:-1], bounds[1:]), dim=1)
+        ids, bins = _bins(xy, sort_depth, radii, hits, height, width)
+        if ids is not None:
             image, transmittance, last = cuda.forward(
                 height, width, ids, bins, xy, conics, features, opacity
             )

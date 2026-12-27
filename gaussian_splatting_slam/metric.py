@@ -44,7 +44,7 @@ class MetricDataManager(FullImageDatamanager[MetricDataset]):
     """Keep Nerfstudio's image index, depth map and camera together during sampling."""
 
 
-def render_depth(camera, means, scales, quats, opacity):
+def render_depth(camera, means, scales, quats, opacity, *, screen_gradients=None):
     """Render expected camera-axis depth in metres using gsplat 0.1.3.
 
     Splatfacto keeps its projection intermediates local and only renders depth
@@ -79,6 +79,9 @@ def render_depth(camera, means, scales, quats, opacity):
         w,
         ((w + 15) // 16, (h + 15) // 16, 1),
     )
+    if screen_gradients is not None and xy.requires_grad:
+        xy.retain_grad()
+        screen_gradients["depth_xy"] = xy
     if not hits.any():
         # gsplat 0.1.3 otherwise reports unit alpha for zero intersections.
         empty = means.new_zeros(h, w, 1)
@@ -119,6 +122,8 @@ class MetricModelConfig(MyModelConfig):
 
 
 class MetricModel(MyModel):
+    collect_screen_gradients = False
+
     def get_outputs(self, camera):
         outputs = super().get_outputs(camera)
         if self.training:
@@ -130,6 +135,7 @@ class MetricModel(MyModel):
                 self.scales.exp(),
                 torch.nn.functional.normalize(self.quats),
                 self.opacities.sigmoid(),
+                screen_gradients=outputs if self.collect_screen_gradients else None,
             )
         return outputs
 

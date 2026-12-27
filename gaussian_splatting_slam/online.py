@@ -10,6 +10,8 @@ from nerfstudio.data.scene_box import SceneBox
 from nerfstudio.models.splatfacto import RGB2SH
 
 from .metric import MetricMethod
+from .refinement import DensityControl, adaptive_scales
+from .tracking_raster import raster_visibility
 
 
 @torch.no_grad()
@@ -44,7 +46,7 @@ def resize_map(model, optimizer, keep, additions):
         name = group["name"]
         (old,) = group["params"]
         extra = additions[name]
-        new = torch.nn.Parameter(torch.cat((old[keep], extra)))
+        new = torch.nn.Parameter(torch.cat((old[keep], extra)), requires_grad=old.requires_grad)
         state = optimizer.state.pop(old, None)
         if state:
             for key in ("exp_avg", "exp_avg_sq"):
@@ -84,6 +86,11 @@ class OnlineMapper:
         joint_window=False,
         seed_spacing=8,
         rotation_keyframes=False,
+        adaptive_seeds=False,
+        densify=False,
+        raster_overlap=False,
+        scheduled_pruning=False,
+        near_plane=0.01,
     ):
         if keyframe_steps < 0 or (keyframe_steps and not monogs):
             raise ValueError("Extra keyframe steps require MonoGS mapping and must be nonnegative")
@@ -91,6 +98,14 @@ class OnlineMapper:
             raise ValueError("Joint window mapping requires MonoGS keyframes")
         if rotation_keyframes and not monogs:
             raise ValueError("Rotation keyframes require a keyframe profile")
+        if not monogs and any((adaptive_seeds, densify, raster_overlap, scheduled_pruning)):
+            raise ValueError("Density and overlap options require a keyframe profile")
+        self.adaptive_seeds = adaptive_seeds
+        self.densify = densify
+        self.raster_overlap = raster_overlap
+        self.scheduled_pruning = scheduled_pruning
+        self.near_plane = near_plane
+        self.density = None
         self.rotation_keyframes = rotation_keyframes
         if type(seed_spacing) is not int or seed_spacing < 1:
             raise ValueError("Gaussian seed spacing must be a positive integer")
@@ -162,21 +177,24 @@ class OnlineMapper:
             ids = torch.randperm(len(points), device=points.device)[:room]
             points, colors, scales = points[ids], colors[ids], scales[ids]
         n = len(points)
+        if self.adaptive_seeds:
+            scales = adaptive_scales(points, batch["depth_image"], scales)
         if self.model is None:
             self.initialize(points, colors)
+            if self.adaptive_seeds:
+                self.model.scales.copy_(scales)
+            if self.densify or self.scheduled_pruning:
+                self.model.collect_screen_gradients = self.densify
+                self.density = DensityControl(points, self.densify, self.scheduled_pruning)
             self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
             self.conflicts = torch.zeros_like(self.support)
             self.unsupported_pruned = 0
             return n, 0
         removed = self.model.num_points - count
         if n or removed:
-            self.support = torch.cat((self.support[keep], self.support.new_zeros(n)))
-            self.conflicts = torch.cat((self.conflicts[keep], self.conflicts.new_zeros(n)))
             quats = points.new_zeros(n, 4)
             quats[:, 0] = 1
-            resize_map(
-                self.model,
-                self.optimizer,
+            self._resize(
                 keep,
                 {
                     "means": points,
@@ -190,6 +208,20 @@ class OnlineMapper:
         return n, removed
 
     @torch.no_grad()
+    def _resize(self, keep, additions):
+        n = len(additions["means"])
+        self.support = torch.cat((self.support[keep], self.support.new_zeros(n)))
+        self.conflicts = torch.cat((self.conflicts[keep], self.conflicts.new_zeros(n)))
+        if self.density is not None:
+            self.density.resize(keep, n, self.step)
+        resize_map(self.model, self.optimizer, keep, additions)
+
+    def _visibility(self, camera, batch):
+        if self.raster_overlap:
+            return raster_visibility(self.model, camera, self.near_plane)
+        return observation_masks(self.model.means, camera, batch)[0]
+
+    @torch.no_grad()
     def _select_keyframe(self, camera, batch):
         """Adapt MonoGS RGB-D overlap and motion tests to predicted depth."""
         if self.window:
@@ -198,12 +230,10 @@ class OnlineMapper:
             if building and self.frames_since_keyframe < 5:
                 return False
 
-            # Project the same surviving map into both views. A depth-consistent
-            # center approximates visibility without retaining stale splat IDs
-            # across pruning and insertion.
-            means = self.model.means
-            current, _ = observation_masks(means, camera, batch)
-            previous, _ = observation_masks(means, *self.window[-1])
+            # Reproject both views using the same surviving rows. Cached IDs
+            # would be stale after pruning, splitting or insertion.
+            current = self._visibility(camera, batch)
+            previous = self._visibility(*self.window[-1])
             overlap = (current & previous).sum() / (current | previous).sum().clamp_min(1)
             if building:
                 accept = overlap < 0.9
@@ -236,7 +266,7 @@ class OnlineMapper:
         # Protect the incoming view and its immediate predecessor. Prefer
         # removing old views with little overlap, then spatially redundant ones.
         candidates = list(self.window)[:-1]
-        masks = torch.stack([observation_masks(self.model.means, *view)[0] for view in candidates])
+        masks = torch.stack([self._visibility(*view) for view in candidates])
         denominator = torch.minimum(masks.sum(1), current.sum()).clamp_min(1)
         overlap = (masks & current).sum(1) / denominator
         stale = (overlap <= 0.3).tolist()
@@ -305,8 +335,14 @@ class OnlineMapper:
         # a time. The shape regularizer applies once per optimizer step.
         photo = geometry = 0
         for count, (view, sample) in enumerate(views, 1):
-            losses = self._rgbd_losses(self.model(view), sample)
+            outputs = self.model(view)
+            losses = self._rgbd_losses(outputs, sample)
             sum(losses.values()).backward()
+            if self.density is not None:
+                self.density.observe(
+                    self.model, self.step + 1, *sample["image"].shape[:2], outputs.get("depth_xy")
+                )
+            del outputs
             photo = photo + losses["main_loss"].detach()
             geometry = geometry + losses["depth_loss"].detach()
         scales = self.model.scales.exp()
@@ -319,6 +355,8 @@ class OnlineMapper:
     def update(self, camera, batch, iterations):
         if iterations < 1:
             raise ValueError("Every mapping frame requires at least one RGB-D update")
+        initial = self.model is None
+        cloned = split = pruned = reset = 0
         added, removed = self.extend(camera, batch)
         if self.monogs:
             # Keep the checkpoint layout compatible with Splatfacto while
@@ -358,6 +396,20 @@ class OnlineMapper:
                 loss.backward()
             self.optimizer.step()
             self.step += 1
+            if self.density is not None:
+                due = self.step % 100 == 0 if initial else self.step % 150 == 50
+                if due:
+                    keep, extra, nc, ns, deletions = self.density.plan(
+                        self.model, self.step, initial, self.max_points
+                    )
+                    if nc or ns or deletions:
+                        self._resize(keep, extra)
+                        added += nc + 2 * ns
+                        removed += ns + deletions
+                        cloned += nc
+                        split += ns
+                        pruned += deletions
+                reset += self.density.reset(self.model, self.optimizer, self.step, initial)
         stats = dict(
             step=self.step,
             added=added,
@@ -368,6 +420,8 @@ class OnlineMapper:
             rgb_loss=losses["main_loss"].item(),
             weighted_depth_loss=losses["depth_loss"].item(),
         )
+        if self.density is not None:
+            stats.update(cloned=cloned, split=split, density_pruned=pruned, opacity_reset=reset)
         if self.monogs:
             stats.update(
                 keyframe=keyframe,
