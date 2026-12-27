@@ -400,7 +400,12 @@ class OnlineMapper:
                 due = self.step % 100 == 0 if initial else self.step % 150 == 50
                 if due:
                     keep, extra, nc, ns, deletions = self.density.plan(
-                        self.model, self.step, initial, self.max_points
+                        self.model,
+                        self.step,
+                        initial,
+                        self.max_points,
+                        self.support,
+                        self.conflicts,
                     )
                     if nc or ns or deletions:
                         self._resize(keep, extra)
@@ -409,7 +414,9 @@ class OnlineMapper:
                         cloned += nc
                         split += ns
                         pruned += deletions
-                reset += self.density.reset(self.model, self.optimizer, self.step, initial)
+                reset += self.density.reset(
+                    self.model, self.optimizer, self.step, initial, self.support, self.conflicts
+                )
         stats = dict(
             step=self.step,
             added=added,

@@ -52,8 +52,13 @@ class DensityControl:
         self.stats[:, 2] = torch.maximum(self.stats[:, 2], radii.float())
         self.stats[:, 4].masked_fill_(visible, step)
 
+    @staticmethod
+    def _supported(support, conflicts):
+        # These counts come from live depth frames, independent of window replays.
+        return (support >= 3) & (support >= conflicts)
+
     @torch.no_grad()
-    def reset(self, model, optimizer, step, initial):
+    def reset(self, model, optimizer, step, initial, support, conflicts):
         due = step == 500 if initial else step % 2001 == 0
         if not self.prune or not due:
             return 0
@@ -61,7 +66,7 @@ class DensityControl:
         mask = (
             torch.ones_like(self.stats[:, 4], dtype=torch.bool)
             if initial
-            else self.stats[:, 4] < step
+            else (step - self.stats[:, 4] >= 150) & ~self._supported(support, conflicts)
         )
         limit = 0.01 if initial else 0.4
         param = model.opacities
@@ -74,7 +79,7 @@ class DensityControl:
         return int(mask.sum())
 
     @torch.no_grad()
-    def plan(self, model, step, initial, capacity):
+    def plan(self, model, step, initial, capacity, support, conflicts):
         """Choose disjoint deletions, exact clones and two-child splits after Adam."""
         gradient, views, radius, birth, _ = self.stats.unbind(1)
         score = gradient / views.clamp_min(1)
@@ -86,13 +91,15 @@ class DensityControl:
                 weak = opacity < 0.005
             else:
                 # Require time and observations to recover after a reset or insertion.
+                suspect = (opacity < 0.7) | (size > 0.1) | (radius > 20)
+                unconfirmed = ~self._supported(support, conflicts)
                 weak = (
                     (step - birth >= 150)
                     & (views >= 3)
-                    & ((opacity < 0.7) | (size > 0.1) | (radius > 20))
+                    & ((opacity < 0.05) | (suspect & unconfirmed))
                 )
             # Bound changes in support per maintenance pass, even on a camera cut.
-            budget = min(len(keep) // 10, len(keep) - 100)
+            budget = min(len(keep) // (10 if initial else 50), len(keep) - 100)
             if budget > 0:
                 idx = torch.where(weak)[0]
                 if len(idx) > budget:
