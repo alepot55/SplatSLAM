@@ -281,7 +281,13 @@ class OnlineMapper:
         if self.window:
             self.frames_since_keyframe += 1
             building = len(self.window) < self.window.maxlen
-            if building and self.frames_since_keyframe < 5:
+            # On widely spaced observations the initial window can lose
+            # overlap before five frames. Keep the visibility test below.
+            if (
+                building
+                and self.frames_since_keyframe < 5
+                and not batch.get("early_keyframe", False)
+            ):
                 return False
 
             # Reproject both views using the same surviving rows. Cached IDs
