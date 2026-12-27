@@ -17,9 +17,17 @@ camera-frame pose increments and an eight-keyframe window. Each update on
 a new keyframe accumulates gradients across active views and up to two
 older views before stepping the Gaussian optimizer. Use `--profile monogs`
 to replay one view per step. The parent supplies fixed intrinsics estimated
-from the first five images for both keyframe profiles. All
-profiles keep accepted poses fixed and omit exposure compensation and
-bundle adjustment.
+from the first five images. These two profiles keep accepted poses and
+exposure fixed by default. The joint window also accepts `--local-ba`
+and `--exposure` independently.
+
+Use `./scripts/start-splatslam.sh --profile monogs-native` from the
+parent checkout to enable both camera optimizations alongside
+keyframe-only insertion, raster visibility and MonoGS-style density
+control. The [window optimizer](gaussian_splatting_slam/window_adjustment.py)
+anchors the first view, refines three recent poses and fits log gain and
+bias for active keyframes. The [comparison](https://github.com/jagennath-hari/RGBD-3DGS-SLAM/blob/feat/splatslam-metric-rgbd/docs/monogs-native.md)
+explains the scheduling and renderer differences.
 
 For either keyframe profile, `--near-plane 0.2` selects a 20 cm tracking
 cutoff and `--stable-projection` differentiates the same clamped

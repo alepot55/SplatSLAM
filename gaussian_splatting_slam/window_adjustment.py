@@ -103,9 +103,10 @@ class WindowAdjustment:
         for exposure in self.exposures.values():
             exposure.requires_grad_()
 
-    def step(self, model, near_plane):
-        for pose in self.poses.values():
-            pose.backward(model, near_plane)
+    def step(self, model, near_plane, *, joint_render=False):
+        if not joint_render:
+            for pose in self.poses.values():
+                pose.backward(model, near_plane)
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
         for pose in self.poses.values():

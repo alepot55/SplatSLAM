@@ -1,4 +1,4 @@
-"""Online density control for the fixed-pose RGB-D mapper."""
+"""Online density control for the RGB-D mapper."""
 
 import math
 
@@ -72,8 +72,12 @@ class DensityControl:
         limit = 0.01 if initial else 0.4
         param = model.opacities
         if self.native:
+            param.grad = None
             if not initial:
                 mask = self.stats[:, 4] != step
+                # Reproduce the pinned MonoGS reset literally. Its visible
+                # entries receive probabilities in the raw logit parameter.
+                param[~mask] = param[~mask].sigmoid()
         else:
             mask &= param[:, 0].sigmoid() > limit
         param[mask] = math.log(limit / (1 - limit))
@@ -84,11 +88,11 @@ class DensityControl:
                     state[key].zero_()
                 else:
                     state[key][mask] = 0
-        return int(mask.sum())
+        return len(mask) if self.native else int(mask.sum())
 
     @torch.no_grad()
     def plan(self, model, step, initial, capacity, support, conflicts):
-        """Choose disjoint deletions, exact clones and two-child splits after Adam."""
+        """Choose disjoint deletions, exact clones and two-child splits."""
         gradient, views, radius, birth, _ = self.stats.unbind(1)
         score = gradient / views.clamp_min(1)
         size = model.scales.exp().amax(dim=1)

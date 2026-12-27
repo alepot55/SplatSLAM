@@ -1,4 +1,4 @@
-"""Fused RGB and metric-depth compositing for a frozen Gaussian map."""
+"""Fused RGB and metric-depth compositing for camera tracking and joint mapping."""
 
 import torch
 from gsplat.utils import compute_cumulative_intersects, map_gaussian_to_intersects
@@ -66,7 +66,10 @@ def raster_visibility(model, camera, near_plane):
 
 class _TrackingRaster(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, xy, sort_depth, radii, conics, hits, features, opacity, height, width):
+    def forward(
+        ctx, xy, sort_depth, radii, conics, hits, features, opacity, height, width, mapping
+    ):
+        ctx.mapping = mapping
         import _splatslam_rgbd as cuda
 
         ids, bins = _bins(xy, sort_depth, radii, hits, height, width)
@@ -76,7 +79,7 @@ class _TrackingRaster(torch.autograd.Function):
             )
             ctx.save_for_backward(ids, bins, xy, conics, features, opacity, transmittance, last)
             return image, 1 - transmittance
-        ctx.save_for_backward(xy, conics, features)
+        ctx.save_for_backward(xy, conics, features, opacity)
         return xy.new_zeros(height, width, 4), xy.new_zeros(height, width)
 
     @staticmethod
@@ -84,11 +87,16 @@ class _TrackingRaster(torch.autograd.Function):
         import _splatslam_rgbd as cuda
 
         tensors = ctx.saved_tensors
-        if len(tensors) == 3:
-            grad_xy, grad_conics, grad_features = map(torch.zeros_like, tensors)
+        grad_opacity = None
+        if len(tensors) == 4:
+            grad_xy, grad_conics, grad_features, grad_opacity = map(torch.zeros_like, tensors)
+        elif ctx.mapping:
+            grad_xy, grad_conics, grad_features, grad_opacity = cuda.mapping_backward(
+                *tensors, grad_image, grad_alpha
+            )
         else:
             grad_xy, grad_conics, grad_features = cuda.backward(*tensors, grad_image, grad_alpha)
-        return grad_xy, None, None, grad_conics, None, grad_features, None, None, None
+        return grad_xy, None, None, grad_conics, None, grad_features, grad_opacity, None, None, None
 
 
 def rasterize(xy, sort_depth, radii, conics, hits, features, opacity, height, width):
@@ -103,4 +111,21 @@ def rasterize(xy, sort_depth, radii, conics, hits, features, opacity, height, wi
         opacity.contiguous(),
         height,
         width,
+        False,
+    )
+
+
+def rasterize_map(xy, sort_depth, radii, conics, hits, features, opacity, height, width):
+    """Use full feature and opacity gradients in the joint RGB-D mapper."""
+    return _TrackingRaster.apply(
+        xy.contiguous(),
+        sort_depth.contiguous(),
+        radii.contiguous(),
+        conics.contiguous(),
+        hits.contiguous(),
+        features.contiguous(),
+        opacity.contiguous(),
+        height,
+        width,
+        True,
     )

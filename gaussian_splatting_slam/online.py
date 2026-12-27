@@ -9,6 +9,7 @@ import torch
 from nerfstudio.data.scene_box import SceneBox
 from nerfstudio.models.splatfacto import RGB2SH
 
+from .joint_raster import render_joint
 from .metric import MetricMethod
 from .refinement import DensityControl, adaptive_scales
 from .tracking_raster import raster_visibility
@@ -129,6 +130,10 @@ class OnlineMapper:
             raise ValueError("Density and overlap options require a keyframe profile")
         if (exposure or local_ba or monogs_native) and not joint_window:
             raise ValueError("Camera adjustment requires joint window mapping")
+        if monogs_native and not all(
+            (exposure, local_ba, densify, adaptive_seeds, scheduled_pruning, raster_overlap)
+        ):
+            raise ValueError("Incomplete MonoGS RGB-D preset")
         self.exposure = exposure
         self.local_ba = local_ba
         self.monogs_native = monogs_native
@@ -335,6 +340,18 @@ class OnlineMapper:
 
         old = self.window[index]
         del self.window[index]
+        if self.monogs_native:
+            # Sample from every past keyframe without parking the entire video on the GPU.
+            view, sample = old
+            self.history.append(
+                (
+                    view,
+                    dict(
+                        sample, image=sample["image"].cpu(), depth_image=sample["depth_image"].cpu()
+                    ),
+                )
+            )
+            return
         # Uniform reservoir over all evicted keyframes, bounded to 16 RGB-D
         # pairs even on full-length runs. Each keyframe leaves the window once.
         if len(self.history) < 16:
@@ -367,32 +384,51 @@ class OnlineMapper:
         # The newest keyframe is at the end of the deque. Re-sample up to
         # two distinct evicted views for each optimizer step.
         yield from reversed(self.window)
-        yield from random.sample(self.history, min(2, len(self.history)))
+        for view, sample in random.sample(self.history, min(2, len(self.history))):
+            if self.monogs_native:
+                device = self.model.means.device
+                sample = dict(
+                    sample,
+                    image=sample["image"].to(device),
+                    depth_image=sample["depth_image"].to(device),
+                )
+            yield view, sample
 
     def _rgbd_losses(self, outputs, sample):
         raw_z = outputs["depth"] * outputs["depth_alpha"]
         return rgbd_losses(outputs["rgb"], raw_z, sample)
 
-    def _backward_views(self, views):
+    def _backward_views(self, views, *, bootstrap=False):
         # Accumulate the sum of view gradients with one render graph live at
         # a time. The shape regularizer applies once per optimizer step.
         photo = geometry = 0
         for count, (view, sample) in enumerate(views, 1):
-            outputs = self.model(view)
-            losses = self._rgbd_losses(outputs, sample)
+            depth_xy = None
+            if self.monogs_native:
+                pose = self.adjustment.poses.get(sample["frame_index"]) if self.adjustment else None
+                rgb, z = render_joint(self.model, view, pose, self.near_plane)
+                losses = rgbd_losses(rgb, z, sample)
+                del rgb, z
+            else:
+                outputs = self.model(view)
+                losses = self._rgbd_losses(outputs, sample)
+                depth_xy = outputs.get("depth_xy")
+                del outputs
             sum(losses.values()).backward()
             if self.density is not None:
                 self.density.observe(
-                    self.model, self.step + 1, *sample["image"].shape[:2], outputs.get("depth_xy")
+                    self.model, self.step + 1, *sample["image"].shape[:2], depth_xy
                 )
-            del outputs
             photo = photo + losses["main_loss"].detach()
             geometry = geometry + losses["depth_loss"].detach()
-        scales = self.model.scales.exp()
-        penalty = 10 * (scales - scales.mean(dim=1, keepdim=True)).abs().mean()
+        penalty = photo.new_zeros(())
+        if not bootstrap:
+            scales = self.model.scales.exp()
+            penalty = 10 * (scales - scales.mean(dim=1, keepdim=True)).abs().mean()
         if not torch.isfinite(photo + geometry + penalty):
             raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
-        penalty.backward()
+        if not bootstrap:
+            penalty.backward()
         return dict(main_loss=photo / count, depth_loss=geometry / count), count
 
     def update(self, camera, batch, iterations):
@@ -441,16 +477,19 @@ class OnlineMapper:
             self.window.append((camera, batch))
         self.model.train()
         rendered = 0
+        bootstrap = self.monogs_native and initial
         for i in range(iterations):
             self.model.step_cb(self.step)
             self.optimizer.zero_grad(set_to_none=True)
             if self.monogs:
                 for group in self.optimizer.param_groups:
                     if group["name"] == "means":
-                        group["lr"] = 0.00096 * 0.01 ** min(self.step / 30000, 1.0)
+                        group["lr"] = (
+                            0.00096 if bootstrap else 0.00096 * 0.01 ** min(self.step / 30000, 1.0)
+                        )
                 replay = joint or (self.monogs_native and not initial)
                 selected = self._window_views() if replay else (next(views),)
-                losses, count = self._backward_views(selected)
+                losses, count = self._backward_views(selected, bootstrap=bootstrap)
                 rendered += count
             else:
                 # Always optimize the incoming frame first, then interleave older views.
@@ -466,8 +505,9 @@ class OnlineMapper:
                     raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
                 loss.backward()
             if adjustment is not None:
-                adjustment.step(self.model, self.near_plane)
-            self.optimizer.step()
+                adjustment.step(self.model, self.near_plane, joint_render=self.monogs_native)
+            if not self.monogs_native:
+                self.optimizer.step()
             self.step += 1
             if self.density is not None:
                 due = (
@@ -482,7 +522,7 @@ class OnlineMapper:
                         self.support,
                         self.conflicts,
                     )
-                    if nc or ns or deletions:
+                    if self.monogs_native or nc or ns or deletions:
                         self._resize(keep, extra)
                         added += nc + 2 * ns
                         removed += ns + deletions
@@ -492,6 +532,10 @@ class OnlineMapper:
                 reset += self.density.reset(
                     self.model, self.optimizer, self.step, initial, self.support, self.conflicts
                 )
+            if self.monogs_native:
+                # The original mapper replaces densified tensors before Adam,
+                # so a new row cannot receive a gradient computed for its parent.
+                self.optimizer.step()
         stats = dict(
             step=self.step,
             added=added,

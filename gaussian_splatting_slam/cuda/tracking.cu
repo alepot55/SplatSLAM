@@ -1,4 +1,4 @@
-// Tracking-only RGB + axial depth. The map has frozen colors and opacity.
+// RGB + axial depth for frozen-map tracking and trainable Gaussian maps.
 // The caller supplies sorted tile lists and differentiates normalization by
 // accumulated opacity. Image coordinates and tile size match gsplat 0.1.3.
 #include <ATen/ATen.h>
@@ -120,10 +120,11 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+template<bool mapping>
 __global__ void composite_vjp(
     Scene s, int h, int w, const float *trans, const int *last,
     const float4 *grad_image, const float *grad_alpha,
-    float2 *dxy, float3 *dconic, float4 *dfeature
+    float2 *dxy, float3 *dconic, float4 *dfeature, float *dopacity
 ) {
     __shared__ Batch batch;
     const int lane = threadIdx.x;
@@ -157,19 +158,18 @@ __global__ void composite_vjp(
             const bool active = idx >= end - 1 - j && raw >= cutoff;
             if (!__any_sync(mask, active)) continue;
 
-            float ds = 0.f, dz = 0.f;
+            float ds = 0.f, weight = 0.f;
             if (active) {
                 const float a = fminf(cap, raw);
                 const float inv = 1.f / (1.f - a);
                 t *= inv;
                 const float4 f = batch.feature[j];
                 const float dot = f.x * v.x + f.y * v.y + f.z * v.z + f.w * v.w;
-                const float weight = a * t;
-                // Clipped opacity is locally constant. The depth feature
-                // still contributes a gradient even for an opaque splat.
+                weight = a * t;
+                // Clipped opacity is locally constant. The RGBZ features
+                // still contribute gradients even for an opaque splat.
                 if (raw < cap) ds = -raw * (t * dot - suffix * inv);
                 suffix += weight * dot;
-                dz = weight * v.w;
             }
 
             // All lanes process the same Gaussian. Reduce before atomics.
@@ -178,7 +178,17 @@ __global__ void composite_vjp(
             const float xx = warp_sum(0.5f * ds * dx * dx);
             const float xy = warp_sum(ds * dx * dy);
             const float yy = warp_sum(0.5f * ds * dy * dy);
-            dz = warp_sum(dz);
+            const float dz = warp_sum(weight * v.w);
+            float dr = 0.f, dg = 0.f, db = 0.f, dop = 0.f;
+            if (mapping) {
+                dr = warp_sum(weight * v.x);
+                dg = warp_sum(weight * v.y);
+                db = warp_sum(weight * v.z);
+                // raw = opacity * exp(-sigma), so dL/dopacity = -ds/opacity.
+                // All lanes share the same opacity and at least one passed
+                // the positive cutoff. Divide once after reducing the warp.
+                dop = warp_sum(-ds);
+            }
             if ((lane & 31) == 0) {
                 const int g = batch.id[j];
                 atomicAdd(&dxy[g].x, gx);
@@ -189,6 +199,12 @@ __global__ void composite_vjp(
                 atomicAdd(&dconic[g].y, xy);
                 atomicAdd(&dconic[g].z, yy);
                 atomicAdd(&dfeature[g].w, dz);
+                if (mapping) {
+                    atomicAdd(&dfeature[g].x, dr);
+                    atomicAdd(&dfeature[g].y, dg);
+                    atomicAdd(&dfeature[g].z, db);
+                    atomicAdd(&dopacity[g], dop / p.z);
+                }
             }
         }
         end -= count;
@@ -249,6 +265,7 @@ std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tenso
     return {img, trans, last};
 }
 
+template<bool mapping>
 std::vector<Tensor> backward(
     const Tensor &ids, const Tensor &bins, const Tensor &xy, const Tensor &conics,
     const Tensor &features, const Tensor &opacity, const Tensor &trans, const Tensor &last,
@@ -271,14 +288,17 @@ std::vector<Tensor> backward(
     auto dxy = at::zeros_like(xy);
     auto dc = at::zeros_like(conics);
     auto df = at::zeros_like(features);
+    auto dop = mapping ? at::zeros_like(opacity) : Tensor();
     const dim3 grid((w + side - 1) / side, (h + side - 1) / side);
-    composite_vjp<<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+    composite_vjp<mapping><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
         s, h, w, trans.data_ptr<float>(), last.data_ptr<int>(),
         reinterpret_cast<const float4 *>(grad_image.data_ptr<float>()), grad_alpha.data_ptr<float>(),
         reinterpret_cast<float2 *>(dxy.data_ptr<float>()),
         reinterpret_cast<float3 *>(dc.data_ptr<float>()),
-        reinterpret_cast<float4 *>(df.data_ptr<float>()));
+        reinterpret_cast<float4 *>(df.data_ptr<float>()),
+        mapping ? dop.data_ptr<float>() : nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (mapping) return {dxy, dc, df, dop};
     return {dxy, dc, df};
 }
 
@@ -490,7 +510,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
         return forward(h,w,ids,bins,xy,conics,features,opacity,true)[0];
     });
-    m.def("backward", &backward);
+    m.def("backward", &backward<false>);
+    m.def("mapping_backward", &backward<true>);
     m.def("pose_forward", &pose_forward);
     m.def("pose_backward", &pose_backward);
 }
