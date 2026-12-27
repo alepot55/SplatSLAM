@@ -23,7 +23,8 @@ def adaptive_scales(points, depth, grid_scales):
 class DensityControl:
     """Collect per-Gaussian screen gradients over the actual mapping views."""
 
-    def __init__(self, points, densify, prune):
+    def __init__(self, points, densify, prune, *, native=False):
+        self.native = native
         self.densify = densify
         self.prune = prune
         # Gradient sum, view count, max radius, birth step and last visible step.
@@ -70,12 +71,19 @@ class DensityControl:
         )
         limit = 0.01 if initial else 0.4
         param = model.opacities
-        mask &= param[:, 0].sigmoid() > limit
+        if self.native:
+            if not initial:
+                mask = self.stats[:, 4] != step
+        else:
+            mask &= param[:, 0].sigmoid() > limit
         param[mask] = math.log(limit / (1 - limit))
         state = optimizer.state.get(param)
         if state:
             for key in ("exp_avg", "exp_avg_sq"):
-                state[key][mask] = 0
+                if self.native:
+                    state[key].zero_()
+                else:
+                    state[key][mask] = 0
         return int(mask.sum())
 
     @torch.no_grad()
@@ -89,6 +97,10 @@ class DensityControl:
             opacity = model.opacities[:, 0].sigmoid()
             if initial:
                 weak = opacity < 0.005
+            elif self.native:
+                # The original densification postfix clears projected radii
+                # before the size test. Its world-space cutoff is 0.1 * 6 m.
+                weak = (opacity < 0.7) | (size > 0.6)
             else:
                 # Require time and observations to recover after a reset or insertion.
                 suspect = (opacity < 0.7) | (size > 0.1) | (radius > 20)
@@ -100,6 +112,8 @@ class DensityControl:
                 )
             # Bound changes in support per maintenance pass, even on a camera cut.
             budget = min(len(keep) // (10 if initial else 50), len(keep) - 100)
+            if self.native:
+                budget = len(keep) - 100
             if budget > 0:
                 idx = torch.where(weak)[0]
                 if len(idx) > budget:
@@ -107,15 +121,19 @@ class DensityControl:
                 keep[idx] = False
         pruned = len(keep) - int(keep.sum())
         slots = min(capacity - len(keep) + pruned, len(keep) // 10)
+        if self.native:
+            slots = capacity - len(keep) + pruned
         active = (
-            torch.where(keep & (score >= 0.0002) & (views >= 2))[0]
+            torch.where(keep & (score >= 0.0002) & (views >= (1 if self.native else 2)))[0]
             if self.densify
             else keep.new_empty(0, dtype=torch.long)
         )
         if len(active) > slots:
             active = active[score[active].topk(slots).indices]
         self.stats[:, :3].zero_()
-        large = size[active] > (0.3 if initial else 0.01)
+        # MonoGS scales the configured extent by the six-metre scene radius.
+        boundary = (0.3 if initial else 0.01) * (6 if self.native else 1)
+        large = size[active] > boundary
         split, clone = active[large], active[~large]
         keep[split] = False
         # Parents are retired only when both children fit in the map.
@@ -126,13 +144,19 @@ class DensityControl:
         }
         n = len(split)
         if n:
-            # Symmetric offsets conserve each parent's center and avoid a random walk.
             scales = model.scales[split].exp()
             axes = quat_to_rotmat(torch.nn.functional.normalize(model.quats[split]))
-            major = scales.argmax(1)
-            direction = axes[torch.arange(n, device=split.device), :, major]
-            shift = direction * (size[split, None] * 0.5)
-            extra["means"][:n] += shift
-            extra["means"][n : 2 * n] -= shift
+            if self.native:
+                # Two independent local Gaussian offsets, rotated into world axes.
+                offsets = torch.randn_like(extra["means"][: 2 * n]) * scales.repeat(2, 1)
+                extra["means"][: 2 * n] += torch.bmm(
+                    axes.repeat(2, 1, 1), offsets[..., None]
+                ).squeeze(-1)
+            else:
+                major = scales.argmax(1)
+                direction = axes[torch.arange(n, device=split.device), :, major]
+                shift = direction * (size[split, None] * 0.5)
+                extra["means"][:n] += shift
+                extra["means"][n : 2 * n] -= shift
             extra["scales"][: 2 * n] -= math.log(1.6)
         return keep, extra, len(clone), n, pruned

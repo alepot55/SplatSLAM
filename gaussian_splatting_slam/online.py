@@ -12,6 +12,7 @@ from nerfstudio.models.splatfacto import RGB2SH
 from .metric import MetricMethod
 from .refinement import DensityControl, adaptive_scales
 from .tracking_raster import raster_visibility
+from .tracking_loss import apply_exposure
 from .window_adjustment import WindowAdjustment, rgbd_losses
 
 
@@ -38,6 +39,28 @@ def candidates(camera, batch, rendered=None, stride=8):
     colors = batch["image"][v, u]
     scales = (stride * z / camera.fx.item()).log()[:, None].expand(-1, 3)
     return points, colors, scales
+
+
+@torch.no_grad()
+def keyframe_seeds(camera, batch, initial):
+    """Sample the full predicted RGB-D keyframe using MonoGS TUM ratios."""
+    depth = batch["depth_image"][..., 0]
+    rgb = batch["image"].float() / 255
+    valid = torch.isfinite(depth) & (depth > 0) & (depth < 100) & (rgb.sum(-1) > 0.01)
+    v, u = torch.where(valid)
+    count = len(v) // (32 if initial else 128)
+    ids = torch.randperm(len(v), device=v.device)[:count]
+    v, u = v[ids], u[ids]
+    z = depth[v, u]
+    x = (u - camera.cx.item()) * z / camera.fx.item()
+    y = (v - camera.cy.item()) * z / camera.fy.item()
+    pose = camera.camera_to_worlds[0]
+    xyz = torch.stack((x, -y, -z), dim=1) @ pose[:, :3].T + pose[:, 3]
+    color = apply_exposure(rgb[v, u], batch.get("exposure")).clamp(0, 1)
+    # Irregular samples have no insertion grid to bound the neighbor estimate.
+    fallback = ((z / camera.fx.item()).log()[:, None]).expand(-1, 3)
+    scales = torch.full_like(fallback, torch.inf) if count >= 4 else fallback
+    return xyz, (255 * color).byte(), scales
 
 
 @torch.no_grad()
@@ -161,17 +184,23 @@ class OnlineMapper:
 
     @torch.no_grad()
     def extend(self, camera, batch):
-        rendered = None if self.model is None else self.model.eval()(camera)
-        points, colors, scales = candidates(camera, batch, rendered, stride=self.seed_spacing)
+        if self.monogs_native:
+            points, colors, scales = keyframe_seeds(camera, batch, self.model is None)
+        else:
+            rendered = None if self.model is None else self.model.eval()(camera)
+            points, colors, scales = candidates(camera, batch, rendered, stride=self.seed_spacing)
         count = 0
         if self.model is not None:
-            supported, conflict = observation_masks(self.model.means, camera, batch)
-            self.support += supported.int()
-            self.conflicts += conflict.int()
-            unsupported = (self.conflicts >= 3) & (self.support < 2)
-            opaque = self.model.opacities.sigmoid().flatten() >= 0.01
-            keep = opaque & ~unsupported
-            self.unsupported_pruned = int((opaque & unsupported).sum())
+            if self.monogs_native:
+                keep = torch.ones_like(self.support, dtype=torch.bool)
+            else:
+                supported, conflict = observation_masks(self.model.means, camera, batch)
+                self.support += supported.int()
+                self.conflicts += conflict.int()
+                unsupported = (self.conflicts >= 3) & (self.support < 2)
+                opaque = self.model.opacities.sigmoid().flatten() >= 0.01
+                keep = opaque & ~unsupported
+                self.unsupported_pruned = int((opaque & unsupported).sum())
             count = int(keep.sum())
             if count < 100:
                 raise RuntimeError("Too few surviving Gaussians to continue mapping")
@@ -191,11 +220,17 @@ class OnlineMapper:
             scales = adaptive_scales(points, batch["depth_image"], scales)
         if self.model is None:
             self.initialize(points, colors)
+            if self.monogs_native:
+                self.model.opacities.zero_()
+                self.model.quats.zero_()
+                self.model.quats[:, 0] = 1
             if self.adaptive_seeds:
                 self.model.scales.copy_(scales)
             if self.densify or self.scheduled_pruning:
                 self.model.collect_screen_gradients = self.densify
-                self.density = DensityControl(points, self.densify, self.scheduled_pruning)
+                self.density = DensityControl(
+                    points, self.densify, self.scheduled_pruning, native=self.monogs_native
+                )
             self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
             self.conflicts = torch.zeros_like(self.support)
             self.unsupported_pruned = 0
@@ -212,7 +247,9 @@ class OnlineMapper:
                     "quats": quats,
                     "features_dc": RGB2SH(colors.float() / 255),
                     "features_rest": points.new_zeros(n, *self.model.features_rest.shape[1:]),
-                    "opacities": torch.logit(points.new_full((n, 1), 0.1)),
+                    "opacities": torch.logit(
+                        points.new_full((n, 1), 0.5 if self.monogs_native else 0.1)
+                    ),
                 },
             )
         return n, removed
@@ -249,7 +286,11 @@ class OnlineMapper:
                 accept = overlap < 0.9
             else:
                 depth = batch["depth_image"]
-                median = depth[torch.isfinite(depth) & (depth > 0)].median()
+                median = (
+                    batch["rendered_median_m"]
+                    if self.monogs_native
+                    else depth[torch.isfinite(depth) & (depth > 0)].median()
+                )
                 center = camera.camera_to_worlds[0, :, 3]
                 last = self.window[-1][0].camera_to_worlds[0, :, 3]
                 distance = (center - last).norm()
@@ -372,12 +413,21 @@ class OnlineMapper:
             else:
                 batch.pop("exposure", None)
         cloned = split = pruned = reset = 0
-        added, removed = self.extend(camera, batch)
+        if self.monogs_native:
+            # Compute overlap before inserting points. Every visibility mask
+            # must refer to the same rows as the map used during tracking.
+            keyframe = self._select_keyframe(camera, batch)
+            added, removed = self.extend(camera, batch) if keyframe else (0, 0)
+            if keyframe and not initial:
+                self.density.stats[:, :3].zero_()
+        else:
+            added, removed = self.extend(camera, batch)
         if self.monogs:
             # Keep the checkpoint layout compatible with Splatfacto while
             # reproducing view-independent colour (zero higher SH orders).
             self.model.features_rest.requires_grad_(False)
-            keyframe = self._select_keyframe(camera, batch)
+            if not self.monogs_native:
+                keyframe = self._select_keyframe(camera, batch)
             if keyframe and self.keyframes > 1:
                 iterations += self.keyframe_steps
             joint = self.joint_window and (keyframe or self.monogs_native) and self.keyframes > 1
@@ -398,7 +448,8 @@ class OnlineMapper:
                 for group in self.optimizer.param_groups:
                     if group["name"] == "means":
                         group["lr"] = 0.00096 * 0.01 ** min(self.step / 30000, 1.0)
-                selected = self._window_views() if joint else (next(views),)
+                replay = joint or (self.monogs_native and not initial)
+                selected = self._window_views() if replay else (next(views),)
                 losses, count = self._backward_views(selected)
                 rendered += count
             else:
@@ -419,7 +470,9 @@ class OnlineMapper:
             self.optimizer.step()
             self.step += 1
             if self.density is not None:
-                due = self.step % 100 == 0 if initial else self.step % 150 == 50
+                due = (
+                    self.step % 100 == int(self.monogs_native) if initial else self.step % 150 == 50
+                )
                 if due:
                     keep, extra, nc, ns, deletions = self.density.plan(
                         self.model,
