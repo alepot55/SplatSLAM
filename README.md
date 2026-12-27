@@ -21,6 +21,14 @@ from the first five images for both keyframe profiles. All
 profiles keep accepted poses fixed and omit exposure compensation and
 bundle adjustment.
 
+For either keyframe profile, `--near-plane 0.2` selects a 20 cm tracking
+cutoff and `--stable-projection` differentiates the same clamped
+covariance projection used in the forward pass. The parent also exposes
+`--adaptive-seeds`, `--densify`, `--raster-overlap` and `--scheduled-pruning`.
+The [density controller](gaussian_splatting_slam/refinement.py) uses
+both RGB and depth gradients. Map edits preserve the Adam state of
+surviving rows and stay within the configured Gaussian budget.
+
 The parent Docker builder compiles the [tracking CUDA extension](gaussian_splatting_slam/cuda/tracking.cu)
 for its pinned PyTorch and gsplat versions. It composites RGB and axial depth
 in one pass and differentiates projected centres, conics and depth. The mapper
