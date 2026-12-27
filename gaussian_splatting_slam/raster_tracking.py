@@ -61,7 +61,10 @@ class FrozenMap:
     """
 
     @torch.no_grad()
-    def __init__(self, model, pose, intrinsics, height, width, downsample=2):
+    def __init__(self, model, pose, intrinsics, height, width, downsample=2, *, near_plane=0.01):
+        if not math.isfinite(near_plane) or near_plane <= 0:
+            raise ValueError("Expected a positive tracking near plane in metres")
+        self.near_plane = near_plane
         self.pose = pose
         self.center = pose[:3, 3]
         self.means = model.means.detach() - self.center
@@ -107,7 +110,7 @@ class FrozenMap:
         # Delta is a local world-axis rotation vector plus translation in metres.
         xyz, rotated = _PoseTransform.apply(self.means, self.quats, delta)
         xy, z, radii, conics, hits, _ = project_gaussians(
-            xyz, self.scales, 1, rotated, *self.projection
+            xyz, self.scales, 1, rotated, *self.projection, clip_thresh=self.near_plane
         )
         xy, z, conics = _ProjectionGrad.apply(xy, z, conics, self.principal)
         # Rasterize z as a feature to differentiate axial depth as well as screen motion.
@@ -229,7 +232,7 @@ def motion_penalty(rotation, translation, weight):
     return 0.5 * weight * (offset @ offset), weight * offset
 
 
-def track_monogs(model, initial_pose, intrinsics, batch, iterations, *, motion_weight=0.0):
+def track_monogs(model, initial_pose, intrinsics, batch, iterations, *, motion_weight=0.0, near_plane=0.01):
     """Optimize six camera increments against a fixed map at native RGB resolution."""
     from .tracking_loss import TrackingLoss
 
@@ -238,7 +241,7 @@ def track_monogs(model, initial_pose, intrinsics, batch, iterations, *, motion_w
     if not math.isfinite(motion_weight) or motion_weight < 0:
         raise ValueError("Invalid motion penalty weight")
     objective = TrackingLoss(batch)
-    scene = FrozenMap(model, initial_pose, intrinsics, *batch["image"].shape[:2], downsample=1)
+    scene = FrozenMap(model, initial_pose, intrinsics, *batch["image"].shape[:2], downsample=1, near_plane=near_plane)
     original = scene.means, scene.quats
     # The camera basis is fixed for projection. Transform a fresh copy of the
     # original splats for each accumulated pose, then differentiate at zero.
