@@ -1,5 +1,6 @@
 """Incremental RGB-D mapping with one persistent SplatSLAM model and Adam state."""
 
+import math
 import random
 from collections import deque
 from copy import deepcopy
@@ -82,11 +83,15 @@ class OnlineMapper:
         keyframe_steps=0,
         joint_window=False,
         seed_spacing=8,
+        rotation_keyframes=False,
     ):
         if keyframe_steps < 0 or (keyframe_steps and not monogs):
             raise ValueError("Extra keyframe steps require MonoGS mapping and must be nonnegative")
         if joint_window and not monogs:
             raise ValueError("Joint window mapping requires MonoGS keyframes")
+        if rotation_keyframes and not monogs:
+            raise ValueError("Rotation keyframes require a keyframe profile")
+        self.rotation_keyframes = rotation_keyframes
         if type(seed_spacing) is not int or seed_spacing < 1:
             raise ValueError("Gaussian seed spacing must be a positive integer")
         self.seed_spacing = seed_spacing
@@ -209,6 +214,13 @@ class OnlineMapper:
                 last = self.window[-1][0].camera_to_worlds[0, :, 3]
                 distance = (center - last).norm()
                 accept = (distance > 0.08 * median) | ((overlap < 0.9) & (distance > 0.05 * median))
+                if self.rotation_keyframes and self.frames_since_keyframe >= 5:
+                    # Pure turns can expose new surfaces with negligible translation.
+                    # trace(R_last.T @ R_now) = 1 + 2 cos(angle). Use a 0.1 rad
+                    # threshold (about 51 pixels near the centre at fx = 512).
+                    previous_axes = self.window[-1][0].camera_to_worlds[0, :, :3]
+                    axes = camera.camera_to_worlds[0, :, :3]
+                    accept |= (previous_axes * axes).sum() < 1 + 2 * math.cos(0.1)
             if not accept:
                 return False
             if len(self.window) > 1:
