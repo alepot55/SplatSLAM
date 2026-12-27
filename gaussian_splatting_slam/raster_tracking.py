@@ -285,8 +285,10 @@ def track_monogs(
     motion_weight=0.0,
     near_plane=0.01,
     stable_projection=False,
+    exposure=False,
+    monogs_native=False,
 ):
-    """Optimize six camera increments against a fixed map at native RGB resolution."""
+    """Optimize pose and optional per-frame exposure against a frozen RGB-D map."""
     from .tracking_loss import TrackingLoss
 
     if iterations < 1:
@@ -310,20 +312,23 @@ def track_monogs(
     basis = Rotation.from_matrix(origin[:3, :3])
     rotation, translation = Rotation.identity(), np.zeros(3)
     local = initial_pose.new_zeros(6, requires_grad=True)
-    # Adam state persists across retractions. Keep the six scalars in float64
-    # on the host alongside the convergence test and SE(3) composition.
-    first, second = np.zeros(6), np.zeros(6)
-    rates = np.array([0.003] * 3 + [0.001] * 3)
-    best = math.inf
+    # Adam state persists across retractions. Update the affine coefficients
+    # alongside the twist to keep one device-to-host synchronization per step.
+    rates = np.array([0.003] * 3 + [0.001] * 3 + ([0.01, 0.01] if exposure else []))
+    first, second = np.zeros_like(rates), np.zeros_like(rates)
+    affine = np.zeros(2)
+    accepted_score = math.inf
     converged = False
     for step in range(iterations + 1):
         final = step == iterations or converged
         with torch.set_grad_enabled(not final):
+            correction = local.new_tensor(affine, requires_grad=not final) if exposure else None
             rgb, z, alpha = scene.render(local, normalize=False)
-            loss, support = objective(rgb, z, alpha)
+            loss, support = objective(rgb, z, alpha, correction)
         values = [loss.detach().view(1), support.view(1)]
         if not final:
-            values.append(torch.autograd.grad(loss, local)[0])
+            variables = (local, correction) if exposure else (local,)
+            values.extend(torch.autograd.grad(loss, variables))
         metrics = torch.cat(values).cpu().double().numpy()
         if not np.isfinite(metrics).all():
             raise RuntimeError("Non-finite camera objective or gradient")
@@ -337,22 +342,31 @@ def track_monogs(
             break
         if not step:
             start = score
-        if score < best:
-            best, coverage = score, mass
-            best_rotation, best_translation = rotation, translation
+        # MonoGS returns the last iterate. Legacy profiles retain the lowest
+        # supported loss, always taking pose and exposure from the same step.
+        if monogs_native or score < accepted_score:
+            accepted_score, coverage = score, mass
+            accepted_rotation, accepted_translation = rotation, translation
+            accepted_affine = affine.copy()
+            if monogs_native:
+                rendered_z, rendered_alpha = z.detach(), alpha.detach()
         if final:
             break
 
         # A left camera-frame twist corresponds to rotating both world-axis
         # gradients back through the constant projection basis.
-        gradient = basis.inv().apply(metrics[2:].reshape(2, 3)).reshape(6)
+        gradient = metrics[2:]
+        gradient[:6] = basis.inv().apply(gradient[:6].reshape(2, 3)).reshape(6)
         if motion_weight:
-            gradient += prior_gradient
+            gradient[:6] += prior_gradient
         first = 0.9 * first + 0.1 * gradient
         second = 0.999 * second + 0.001 * gradient**2
         m = first / (1 - 0.9 ** (step + 1))
         v = second / (1 - 0.999 ** (step + 1))
-        twist = -rates * m / (np.sqrt(v) + 1e-8)
+        increment = -rates * m / (np.sqrt(v) + 1e-8)
+        if exposure:
+            affine += increment[6:]
+        twist = increment[:6]
         converged = np.linalg.norm(twist) < 1e-4
         dr, dt = camera_increment(twist)
         rotation, translation = dr * rotation, dr.apply(translation) + dt
@@ -362,13 +376,22 @@ def track_monogs(
         scene.means, scene.quats = _PoseTransform.apply(*original, local.new_tensor(update))
 
     pose = np.eye(4)
-    corrected = basis * best_rotation.inv()
+    corrected = basis * accepted_rotation.inv()
     pose[:3, :3] = corrected.as_matrix()
-    pose[:3, 3] = origin[:3, 3] - corrected.apply(best_translation)
-    return initial_pose.new_tensor(pose), dict(
+    pose[:3, 3] = origin[:3, 3] - corrected.apply(accepted_translation)
+    stats = dict(
         tracking_initial=float(start),
-        tracking_loss=float(best),
+        tracking_loss=float(accepted_score),
         tracking_support=float(coverage),
         tracking_iterations=step,
         tracking_converged=bool(converged),
     )
+    if exposure:
+        stats["exposure"] = accepted_affine.tolist()
+    if monogs_native:
+        valid = (rendered_z > 0) & torch.isfinite(rendered_z) & (rendered_alpha > 0.95)
+        depths = rendered_z[valid]
+        if not depths.numel():
+            raise RuntimeError("No supported depth for keyframe selection")
+        stats["rendered_median_m"] = depths.median().item()
+    return initial_pose.new_tensor(pose), stats

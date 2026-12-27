@@ -12,6 +12,7 @@ from nerfstudio.models.splatfacto import RGB2SH
 from .metric import MetricMethod
 from .refinement import DensityControl, adaptive_scales
 from .tracking_raster import raster_visibility
+from .window_adjustment import WindowAdjustment, rgbd_losses
 
 
 @torch.no_grad()
@@ -91,6 +92,9 @@ class OnlineMapper:
         raster_overlap=False,
         scheduled_pruning=False,
         near_plane=0.01,
+        exposure=False,
+        local_ba=False,
+        monogs_native=False,
     ):
         if keyframe_steps < 0 or (keyframe_steps and not monogs):
             raise ValueError("Extra keyframe steps require MonoGS mapping and must be nonnegative")
@@ -100,6 +104,12 @@ class OnlineMapper:
             raise ValueError("Rotation keyframes require a keyframe profile")
         if not monogs and any((adaptive_seeds, densify, raster_overlap, scheduled_pruning)):
             raise ValueError("Density and overlap options require a keyframe profile")
+        if (exposure or local_ba or monogs_native) and not joint_window:
+            raise ValueError("Camera adjustment requires joint window mapping")
+        self.exposure = exposure
+        self.local_ba = local_ba
+        self.monogs_native = monogs_native
+        self.adjustment = None
         self.adaptive_seeds = adaptive_seeds
         self.densify = densify
         self.raster_overlap = raster_overlap
@@ -319,16 +329,8 @@ class OnlineMapper:
         yield from random.sample(self.history, min(2, len(self.history)))
 
     def _rgbd_losses(self, outputs, sample):
-        rgb = sample["image"].float() / 255
-        depth = sample["depth_image"]
-        valid = torch.isfinite(depth) & (depth > 0.01)
-        if not valid.any():
-            raise ValueError("Mapping requires valid predicted depth")
-        # MonoGS compares accumulated axial depth (before dividing by alpha).
         raw_z = outputs["depth"] * outputs["depth_alpha"]
-        photo = (outputs["rgb"] - rgb).abs() * (rgb.sum(-1, keepdim=True) > 0.01)
-        geometry = torch.where(valid, raw_z - depth, 0).abs()
-        return dict(main_loss=0.9 * photo.mean(), depth_loss=0.1 * geometry.mean())
+        return rgbd_losses(outputs["rgb"], raw_z, sample)
 
     def _backward_views(self, views):
         # Accumulate the sum of view gradients with one render graph live at
@@ -356,6 +358,19 @@ class OnlineMapper:
         if iterations < 1:
             raise ValueError("Every mapping frame requires at least one RGB-D update")
         initial = self.model is None
+        adjustment = None
+        if self.exposure or self.local_ba or self.monogs_native:
+            # Keep refinement state private to each view even if the caller
+            # reuses its input dictionary on subsequent frames.
+            batch = dict(batch)
+            index = batch["frame_index"]
+            if type(index) is not int or index < 0 or (index == 0) != initial:
+                raise ValueError("Camera adjustment needs zero-based frame indices")
+            if self.exposure:
+                ab = [0.0, 0.0] if initial else batch.get("exposure", [0.0, 0.0])
+                batch["exposure"] = batch["depth_image"].new_tensor(ab)
+            else:
+                batch.pop("exposure", None)
         cloned = split = pruned = reset = 0
         added, removed = self.extend(camera, batch)
         if self.monogs:
@@ -365,7 +380,12 @@ class OnlineMapper:
             keyframe = self._select_keyframe(camera, batch)
             if keyframe and self.keyframes > 1:
                 iterations += self.keyframe_steps
-            joint = self.joint_window and keyframe and self.keyframes > 1
+            joint = self.joint_window and (keyframe or self.monogs_native) and self.keyframes > 1
+            if joint and (self.local_ba or self.exposure):
+                if keyframe:
+                    self.adjustment = WindowAdjustment(self.window, self.local_ba, self.exposure)
+                adjustment = self.adjustment
+                adjustment.begin()
             views = self._mapping_views(camera, batch, keyframe, iterations)
         else:
             self.window.append((camera, batch))
@@ -394,6 +414,8 @@ class OnlineMapper:
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
                 loss.backward()
+            if adjustment is not None:
+                adjustment.step(self.model, self.near_plane)
             self.optimizer.step()
             self.step += 1
             if self.density is not None:
@@ -436,4 +458,8 @@ class OnlineMapper:
                 mapping_iterations=iterations,
                 mapping_views=rendered,
             )
+        if self.local_ba or self.exposure or self.monogs_native:
+            stats["active_keyframes"] = [s["frame_index"] for _, s in reversed(self.window)]
+        if adjustment is not None:
+            stats["keyframe_updates"] = adjustment.finish()
         return stats

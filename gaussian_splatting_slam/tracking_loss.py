@@ -6,6 +6,14 @@ import torch
 import torch.nn.functional as F
 
 
+def apply_exposure(rgb, exposure):
+    """Apply per-view log gain and bias to a render, without clipping RGB."""
+    if exposure is None:
+        return rgb
+    log_gain, bias = torch.as_tensor(exposure, dtype=rgb.dtype, device=rgb.device).unbind()
+    return log_gain.exp() * rgb + bias
+
+
 @lru_cache(maxsize=4)
 def _scharr(device):
     kernel = torch.tensor(
@@ -35,9 +43,10 @@ class TrackingLoss:
         self.valid_depth = torch.isfinite(depth) & (depth > 0.01)
         self.depth = torch.where(self.valid_depth, depth, 0)
 
-    def __call__(self, rgb, z, alpha):
+    def __call__(self, rgb, z, alpha, exposure=None):
         # MonoGS ignores grad_out_opacity. Keep the opacity weight fixed while
         # differentiating through the composited color and depth channels.
+        rgb = apply_exposure(rgb, exposure)
         photo = (rgb - self.rgb).abs().mean(dim=-1) * self.photo_mask * alpha.detach()
         covered = self.valid_depth & (alpha > 0.95)
         geometry = (z - self.depth).abs() * covered
