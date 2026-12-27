@@ -65,7 +65,8 @@ __device__ __forceinline__ int2 range_for_tile(Scene s) {
     return r;
 }
 
-__global__ void composite(Scene s, int h, int w, float4 *image, float *trans, int *last) {
+template<bool count_touches>
+__global__ void composite(Scene s, int h, int w, float4 *image, float *trans, int *last, int *touches) {
     __shared__ Batch batch;
     const int lane = threadIdx.x;
     const int x = blockIdx.x * side + lane % side;
@@ -92,6 +93,7 @@ __global__ void composite(Scene s, int h, int w, float4 *image, float *trans, in
                     done = true;
                     break;
                 }
+                if (count_touches && next > 0.5f) atomicExch(touches + batch.id[j], 1);
                 const float4 f = batch.feature[j];
                 const float weight = a * t;
                 v.x += weight * f.x;
@@ -225,16 +227,24 @@ Scene scene(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins, const T
 
 std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins,
                             const Tensor &xy, const Tensor &conics, const Tensor &features,
-                            const Tensor &opacity) {
+                            const Tensor &opacity, bool visibility) {
     auto s = scene(h, w, ids, bins, xy, conics, features, opacity);
     c10::cuda::CUDAGuard guard(xy.device());
     auto img = at::empty({h, w, 4}, xy.options());
     auto trans = at::empty({h, w}, xy.options());
     auto last = at::empty({h, w}, ids.options());
     const dim3 grid((w + side - 1) / side, (h + side - 1) / side);
-    composite<<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+    if (visibility) {
+        auto touched = at::zeros({s.points}, ids.options());
+        composite<true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+            s,h,w,reinterpret_cast<float4 *>(img.data_ptr<float>()),trans.data_ptr<float>(),
+            last.data_ptr<int>(),touched.data_ptr<int>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return {touched};
+    }
+    composite<false><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
         s, h, w, reinterpret_cast<float4 *>(img.data_ptr<float>()),
-        trans.data_ptr<float>(), last.data_ptr<int>());
+        trans.data_ptr<float>(), last.data_ptr<int>(), nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {img, trans, last};
 }
@@ -385,10 +395,101 @@ Tensor pose_backward(const Tensor &xyz, const Tensor &rotated, const Tensor &del
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return partials.sum(0);
 }
+// Adjoint of perspective projection for a rigidly moving Gaussian. W is the
+// fixed world-to-camera basis. The input covariance is in world coordinates.
+__device__ float dot3(float3 a, float3 b) {
+    return a.x*b.x + a.y*b.y + a.z*b.z;
+}
+__device__ float3 cross3(float3 a, float3 b) {
+    return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x};
+}
+__device__ float3 combine(float a, float3 x, float b, float3 y) {
+    return {a*x.x+b*y.x, a*x.y+b*y.y, a*x.z+b*y.z};
+}
+__device__ float3 covariance(const float *c, float3 x) {
+    return {c[0]*x.x+c[1]*x.y+c[2]*x.z, c[1]*x.x+c[3]*x.y+c[4]*x.z,
+            c[2]*x.x+c[4]*x.y+c[5]*x.z};
+}
+
+__global__ void project_twist(int n, const float3 *points, const float *cov, const int *radii,
+    const float3 *conic, const float *view, const float *delta, float fx, float fy,
+    float limx, float limy, const float2 *gxy, const float *gz, const float3 *gq,
+    float *out) {
+    int i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= n || radii[i] <= 0) return;
+    const float3 u = {view[0],view[1],view[2]}, v = {view[4],view[5],view[6]};
+    const float3 w = {view[8],view[9],view[10]}, p = points[i];
+    const float x = dot3(p,u), y = dot3(p,v), z = dot3(p,w);
+    const float rx = x/z, ry = y/z;
+    const float sx = fminf(limx,fmaxf(-limx,rx)), sy = fminf(limy,fmaxf(-limy,ry));
+    const float3 j0 = combine(fx/z,u,-fx*sx/z,w), j1 = combine(fy/z,v,-fy*sy/z,w);
+
+    // Q = (J C J^T + 0.3 I)^-1. The packed off-diagonal appears twice.
+    const float3 q = conic[i], g = gq[i];
+    const float a = -(q.x*q.x*g.x + q.x*q.y*g.y + q.y*q.y*g.z);
+    const float b = -(q.x*q.y*g.x + 0.5f*(q.x*q.z+q.y*q.y)*g.y + q.y*q.z*g.z);
+    const float c = -(q.y*q.y*g.x + q.y*q.z*g.y + q.z*q.z*g.z);
+    const float3 h0 = covariance(cov+6*i, j0), h1 = covariance(cov+6*i, j1);
+    const float3 d0 = combine(2*a,h0,2*b,h1), d1 = combine(2*b,h0,2*c,h1);
+
+    // Differentiate the clamped slopes only inside their limits. The 1/Z
+    // factor in each row of J remains active even outside those limits.
+    const float dx = fabsf(rx) < limx ? -fx*dot3(d0,w)/(z*z) : 0.f;
+    const float dy = fabsf(ry) < limy ? -fy*dot3(d1,w)/(z*z) : 0.f;
+    const float inv = 1.f/(z+1e-6f);
+    const float mx = fx*gxy[i].x*inv, my = fy*gxy[i].y*inv;
+    const float dz = gz[i] - inv*(x*mx+y*my) - dx*rx - dy*ry
+                     - (dot3(d0,j0)+dot3(d1,j1))/z;
+    const float3 trans = combine(1.f,combine(mx+dx,u,my+dy,v),dz,w);
+
+    // A left rotation changes both the center and covariance axes.
+    const float3 center = {p.x-delta[3],p.y-delta[4],p.z-delta[5]};
+    float3 torque = combine(1.f,cross3(center,trans),1.f,
+        combine(1.f,cross3(d0,j0),1.f,cross3(d1,j1)));
+    const float3 half = {delta[0]*.5f, delta[1]*.5f, delta[2]*.5f};
+    const float k = 1.f/(1.f+dot3(half,half));
+    const float3 rot = combine(k,torque,k,cross3(torque,half));
+    float *dst = out+6*i;
+    dst[0]=rot.x; dst[1]=rot.y; dst[2]=rot.z;
+    dst[3]=trans.x; dst[4]=trans.y; dst[5]=trans.z;
+}
+
+Tensor projection_backward(const Tensor &xyz, const Tensor &cov, const Tensor &radii,
+    const Tensor &conic, const Tensor &view, const Tensor &delta, float fx, float fy,
+    int h, int w, Tensor gxy, Tensor gz, Tensor gq) {
+    c10::cuda::CUDAGuard guard(xyz.device());
+    gxy=gxy.contiguous(); gz=gz.contiguous(); gq=gq.contiguous();
+    check(xyz,xyz,at::kFloat); check(cov,xyz,at::kFloat); check(radii,xyz,at::kInt);
+    check(conic,xyz,at::kFloat); check(view,xyz,at::kFloat); check(delta,xyz,at::kFloat);
+    check(gxy,xyz,at::kFloat,8); check(gz,xyz,at::kFloat); check(gq,xyz,at::kFloat);
+    const auto n = xyz.size(0);
+    TORCH_CHECK(n > 0 && n <= INT_MAX/6 && xyz.numel()==3*n && cov.numel()==6*n &&
+        radii.numel()==n && conic.numel()==3*n && view.numel()==12 && delta.numel()==6 &&
+        gxy.numel()==2*n && gz.numel()==n && gq.numel()==3*n && fx>0 && fy>0 && h>0 && w>0,
+        "Invalid projection gradient inputs");
+    auto partials = at::zeros({n,6},xyz.options());
+    project_twist<<<(n+threads-1)/threads,threads,0,c10::cuda::getCurrentCUDAStream()>>>(
+        n,reinterpret_cast<const float3 *>(xyz.data_ptr<float>()),cov.data_ptr<float>(),
+        radii.data_ptr<int>(),reinterpret_cast<const float3 *>(conic.data_ptr<float>()),
+        view.data_ptr<float>(),delta.data_ptr<float>(),fx,fy,.65f*w/fx,.65f*h/fy,
+        reinterpret_cast<const float2 *>(gxy.data_ptr<float>()),gz.data_ptr<float>(),
+        reinterpret_cast<const float3 *>(gq.data_ptr<float>()),partials.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return partials.sum(0);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("forward", &forward);
+    m.def("projection_backward", &projection_backward);
+    m.def("forward", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
+          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
+        return forward(h,w,ids,bins,xy,conics,features,opacity,false);
+    });
+    m.def("visibility", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
+          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
+        return forward(h,w,ids,bins,xy,conics,features,opacity,true)[0];
+    });
     m.def("backward", &backward);
     m.def("pose_forward", &pose_forward);
     m.def("pose_backward", &pose_backward);

@@ -14,6 +14,30 @@ from scipy.spatial.transform import Rotation
 from .tracking_raster import rasterize
 
 
+class _PoseProjection(torch.autograd.Function):
+    """Use gsplat's forward with a pose-only adjoint of its clamped footprint."""
+
+    @staticmethod
+    def forward(ctx, delta, means, quats, scales, projection, near_plane):
+        import _splatslam_rgbd as cuda
+
+        xyz, rotated = cuda.pose_forward(means, quats, delta)
+        xy, z, radii, conics, hits, cov = project_gaussians(
+            xyz, scales, 1, rotated, *projection, clip_thresh=near_plane
+        )
+        view, _, fx, fy, _, _, h, w, _ = projection
+        ctx.save_for_backward(xyz, cov, radii, conics, view, delta)
+        ctx.camera = fx, fy, h, w
+        return xy, z, radii, conics, hits
+
+    @staticmethod
+    def backward(ctx, gxy, gz, _gr, gq, _gh):
+        import _splatslam_rgbd as cuda
+
+        grad = cuda.projection_backward(*ctx.saved_tensors, *ctx.camera, gxy, gz, gq)
+        return grad, None, None, None, None, None
+
+
 class _ProjectionGrad(torch.autograd.Function):
     """Adapt the backward pass of gsplat 0.1.3 to the pinhole projection."""
 
@@ -61,10 +85,22 @@ class FrozenMap:
     """
 
     @torch.no_grad()
-    def __init__(self, model, pose, intrinsics, height, width, downsample=2, *, near_plane=0.01):
+    def __init__(
+        self,
+        model,
+        pose,
+        intrinsics,
+        height,
+        width,
+        downsample=2,
+        *,
+        near_plane=0.01,
+        stable_projection=False,
+    ):
         if not math.isfinite(near_plane) or near_plane <= 0:
             raise ValueError("Expected a positive tracking near plane in metres")
         self.near_plane = near_plane
+        self.stable_projection = stable_projection
         self.pose = pose
         self.center = pose[:3, 3]
         self.means = model.means.detach() - self.center
@@ -108,11 +144,16 @@ class FrozenMap:
 
     def render(self, delta, *, normalize=True):
         # Delta is a local world-axis rotation vector plus translation in metres.
-        xyz, rotated = _PoseTransform.apply(self.means, self.quats, delta)
-        xy, z, radii, conics, hits, _ = project_gaussians(
-            xyz, self.scales, 1, rotated, *self.projection, clip_thresh=self.near_plane
-        )
-        xy, z, conics = _ProjectionGrad.apply(xy, z, conics, self.principal)
+        if self.stable_projection:
+            xy, z, radii, conics, hits = _PoseProjection.apply(
+                delta, self.means, self.quats, self.scales, self.projection, self.near_plane
+            )
+        else:
+            xyz, rotated = _PoseTransform.apply(self.means, self.quats, delta)
+            xy, z, radii, conics, hits, _ = project_gaussians(
+                xyz, self.scales, 1, rotated, *self.projection, clip_thresh=self.near_plane
+            )
+            xy, z, conics = _ProjectionGrad.apply(xy, z, conics, self.principal)
         # Rasterize z as a feature to differentiate axial depth as well as screen motion.
         features = torch.cat((self.colors, z[:, None]), dim=1)
         # Exactly coplanar splats have no unique visibility order. Keep each
@@ -121,6 +162,8 @@ class FrozenMap:
         sort_depth = z
         if self.group_count < len(z):
             with torch.no_grad():
+                if self.stable_projection:
+                    xyz, _ = _PoseTransform.apply(self.means, self.quats, delta)
                 full_z = xyz @ self.pose[:3, 2]
                 order = z.new_zeros(self.group_count)
                 order.scatter_reduce_(0, self.order_groups, full_z, "mean", include_self=False)
@@ -232,7 +275,17 @@ def motion_penalty(rotation, translation, weight):
     return 0.5 * weight * (offset @ offset), weight * offset
 
 
-def track_monogs(model, initial_pose, intrinsics, batch, iterations, *, motion_weight=0.0, near_plane=0.01):
+def track_monogs(
+    model,
+    initial_pose,
+    intrinsics,
+    batch,
+    iterations,
+    *,
+    motion_weight=0.0,
+    near_plane=0.01,
+    stable_projection=False,
+):
     """Optimize six camera increments against a fixed map at native RGB resolution."""
     from .tracking_loss import TrackingLoss
 
@@ -241,7 +294,15 @@ def track_monogs(model, initial_pose, intrinsics, batch, iterations, *, motion_w
     if not math.isfinite(motion_weight) or motion_weight < 0:
         raise ValueError("Invalid motion penalty weight")
     objective = TrackingLoss(batch)
-    scene = FrozenMap(model, initial_pose, intrinsics, *batch["image"].shape[:2], downsample=1, near_plane=near_plane)
+    scene = FrozenMap(
+        model,
+        initial_pose,
+        intrinsics,
+        *batch["image"].shape[:2],
+        downsample=1,
+        near_plane=near_plane,
+        stable_projection=stable_projection,
+    )
     original = scene.means, scene.quats
     # The camera basis is fixed for projection. Transform a fresh copy of the
     # original splats for each accumulated pose, then differentiate at zero.
