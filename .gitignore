@@ -1,9 +1,9 @@
-data/*
-my_method.egg-info/*
-outputs/*
-my_method/__pycache__/*
-my_data/*
-my_method/outputs/*
-build/*
-gaussian_splatting_slam.egg-info/*
-renders/*
+__pycache__/
+*.egg-info/
+build/
+
+# videos, processed captures and trained maps
+data/
+my_data/
+outputs/
+renders/

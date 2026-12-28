@@ -1,10 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "gaussian_splatting_slam"
 version = "1.0.0"
+description = "Rooms rebuilt from ordinary video as 3D Gaussians, on Nerfstudio's splatfacto"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { file = "LICENSE" }
+authors = [{ name = "Alessandro Potenza" }]
 
+# Later releases of Nerfstudio changed the functions this code calls.
 dependencies = [
-    "nerfstudio" # you may want to consider pinning the version, ie "nerfstudio==0.1.19"
+    "nerfstudio==1.0.1",
+    "numpy<2",
 ]
+
+[project.urls]
+Homepage = "https://alepot55.github.io/alepot55/projects/slam-gaussian-splatting/"
+Repository = "https://github.com/alepot55/SplatSLAM"
 
 [tool.setuptools.packages.find]
 include = ["gaussian_splatting_slam*"]
