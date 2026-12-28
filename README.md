@@ -117,4 +117,4 @@ Kitchen
 
 </details>
 
-By Alessandro Potenza. [MIT](https://opensource.org/licenses/MIT) licence. Thanks to the [Nerfstudio](https://github.com/nerfstudio-project/nerfstudio) team, whose library this extends.
+By Alessandro Potenza. [MIT licence](LICENSE). Thanks to the [Nerfstudio](https://github.com/nerfstudio-project/nerfstudio) team, whose library this extends.

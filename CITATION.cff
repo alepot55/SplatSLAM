@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: If you use this code, please cite it as below.
+title: SplatSLAM
+type: software
+authors:
+  - family-names: Potenza
+    given-names: Alessandro
+    orcid: "https://orcid.org/0009-0004-6106-139X"
+license: MIT
+repository-code: "https://github.com/alepot55/SplatSLAM"
