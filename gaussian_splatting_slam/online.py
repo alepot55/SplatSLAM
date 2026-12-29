@@ -262,7 +262,12 @@ class OnlineMapper:
         return n, removed
 
     @torch.no_grad()
-    def _resize(self, keep, additions):
+    def _resize(self, keep, additions, *, parents=None, split_count=0):
+        """Resize Gaussian rows and expose their lineage to auxiliary map state.
+
+        New observations have no parents. Density control appends two blocks of
+        split_count children, then clones, all indexed into the original rows.
+        """
         n = len(additions["means"])
         self.support = torch.cat((self.support[keep], self.support.new_zeros(n)))
         self.conflicts = torch.cat((self.conflicts[keep], self.conflicts.new_zeros(n)))
@@ -520,16 +525,17 @@ class OnlineMapper:
             if self.density is not None:
                 due = self.step % 100 == int(self.rgbd_preset) if initial else self.step % 150 == 50
                 if due:
-                    keep, extra, nc, ns, deletions = self.density.plan(
+                    keep, extra, nc, ns, deletions, parents = self.density.plan(
                         self.model,
                         self.step,
                         initial,
                         self.max_points,
                         self.support,
                         self.conflicts,
+                        return_parents=True,
                     )
                     if self.rgbd_preset or nc or ns or deletions:
-                        self._resize(keep, extra)
+                        self._resize(keep, extra, parents=parents, split_count=ns)
                         added += nc + 2 * ns
                         removed += ns + deletions
                         cloned += nc

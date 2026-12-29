@@ -91,8 +91,12 @@ class DensityControl:
         return len(mask) if self.native else int(mask.sum())
 
     @torch.no_grad()
-    def plan(self, model, step, initial, capacity, support, conflicts):
-        """Choose disjoint deletions, exact clones and two-child splits."""
+    def plan(self, model, step, initial, capacity, support, conflicts, *, return_parents=False):
+        """Choose deletions, exact clones and two-child splits.
+
+        With return_parents, also return the original row indices used to
+        gather the appended parameters, including the retired split parents.
+        """
         gradient, views, radius, birth, _ = self.stats.unbind(1)
         score = gradient / views.clamp_min(1)
         size = model.scales.exp().amax(dim=1)
@@ -163,4 +167,5 @@ class DensityControl:
                 extra["means"][:n] += shift
                 extra["means"][n : 2 * n] -= shift
             extra["scales"][: 2 * n] -= math.log(1.6)
-        return keep, extra, len(clone), n, pruned
+        result = keep, extra, len(clone), n, pruned
+        return (*result, source) if return_parents else result

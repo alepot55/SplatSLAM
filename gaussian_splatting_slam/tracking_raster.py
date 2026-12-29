@@ -22,13 +22,10 @@ def _bins(xy, sort_depth, radii, hits, height, width):
     return None, None
 
 
-@torch.no_grad()
-def raster_visibility(model, camera, near_plane):
-    """Boolean contribution per splat before the pixel becomes half opaque."""
+def _project_tiles(model, camera, near_plane):
     from gsplat.project_gaussians import project_gaussians
     from nerfstudio.models.splatfacto import projection_matrix
     import math
-    import _splatslam_rgbd as cuda
 
     xyz = model.means
     c2w = camera.camera_to_worlds[0]
@@ -57,6 +54,32 @@ def raster_visibility(model, camera, near_plane):
         clip_thresh=near_plane,
     )
     ids, bins = _bins(xy, z, radii, hits, h, w)
+    return h, w, ids, bins, xy, z, conics
+
+
+@torch.no_grad()
+def raster_features(model, camera, near_plane, depth, grid):
+    """Sum patch features and their depth-consistent alpha*T mass per Gaussian."""
+    import _splatslam_rgbd as cuda
+
+    xyz = model.means
+    if len(xyz):
+        h, w, ids, bins, xy, z, conics = _project_tiles(model, camera, near_plane)
+        if ids is not None:
+            sums, weights = cuda.features(
+                h, w, ids, bins, xy, z, conics, model.opacities.sigmoid(), depth, grid
+            )
+            return sums, weights
+    return xyz.new_zeros(len(xyz), 64), xyz.new_zeros(len(xyz))
+
+
+@torch.no_grad()
+def raster_visibility(model, camera, near_plane):
+    """Boolean contribution per splat before the pixel becomes half opaque."""
+    import _splatslam_rgbd as cuda
+
+    xyz = model.means
+    h, w, ids, bins, xy, _, conics = _project_tiles(model, camera, near_plane)
     if ids is None:
         return xyz.new_zeros(len(xyz), dtype=torch.bool)
     return cuda.visibility(

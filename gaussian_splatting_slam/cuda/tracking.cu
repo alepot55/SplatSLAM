@@ -265,6 +265,120 @@ std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tenso
     return {img, trans, last};
 }
 
+constexpr int channels = 64;
+
+// Assign individual pixel centers to the corresponding patch. A splat
+// spanning a patch boundary can thus receive evidence from both sides.
+__device__ int patch_at(int p, int size, int patches) {
+    return ((2LL * p + 1) * patches) / (2LL * size);
+}
+
+__global__ void accumulate_features(Scene s, int h, int w, const float *depth,
+                                    int gh, int gw, const float *grid,
+                                    float *sums, float *weights) {
+    __shared__ Batch batch;
+    // A 16x16 tile normally touches at most 3x3 UniDepth patches. Use
+    // smaller batches for finer grids to keep shared memory bounded.
+    constexpr int capacity = threads * 9;
+    __shared__ float votes[capacity];
+    const int2 r = range_for_tile(s);
+    if (r.x == r.y) return;
+    const int lane = threadIdx.x;
+    const int left = blockIdx.x * side, top = blockIdx.y * side;
+    const int x = left + lane % side, y = top + lane / side;
+    const int col = patch_at(left, w, gw), row = patch_at(top, h, gh);
+    const int cols = patch_at(min(left + side, w) - 1, w, gw) - col + 1;
+    const int rows = patch_at(min(top + side, h) - 1, h, gh) - row + 1;
+    const int patches = rows * cols;
+    const int patch = (patch_at(y, h, gh) - row) * cols + patch_at(x, w, gw) - col;
+    const float d = x < w && y < h ? depth[y * w + x] : 0.f;
+    bool done = !(d > 0.f && isfinite(d));
+    const float inv_tol = 1.f / (0.03f + 0.06f * d);
+    float t = 1.f;
+    for (int base = r.x; base < r.y; ) {
+        if (!__syncthreads_count(!done)) break;
+        const int count = min(min(threads, capacity / patches), r.y - base);
+        for (int k = lane; k < count * patches; k += threads) votes[k] = 0.f;
+        if (lane < count) batch.load(s, lane, base + lane);
+        __syncthreads();
+        if (!done) {
+            for (int j = 0; j < count; ++j) {
+                const float3 p = batch.center[j];
+                const float a = fminf(cap, opacity_at(p.x - x, p.y - y, batch.conic[j], p.z));
+                if (a < cutoff) continue;
+                const float next = t * (1.f - a);
+                if (next <= 1.e-4f) {
+                    done = true;
+                    break;
+                }
+                // Tukey weight on axial depth. Even a rejected foreground
+                // surface consumes transmittance and occludes deeper splats.
+                const float z = batch.feature[j].w;
+                const float residual = (d - z) * inv_tol;
+                const float q = 1.f - residual * residual;
+                if (z > 0.f && q > 0.f)
+                    atomicAdd(&votes[j * patches + patch], t * a * q * q);
+                t = next;
+            }
+        }
+        __syncthreads();
+        // One warp per splat, two channels per lane. Flush once per tile
+        // instead of making 64 global atomic updates per contributing pixel.
+        const int c = lane % 32;
+        for (int j = lane / 32; j < count; j += threads / 32) {
+            float total = 0.f, lo = 0.f, hi = 0.f;
+            for (int k = 0; k < patches; ++k) {
+                const float vote = votes[j * patches + k];
+                if (vote == 0.f) continue;
+                const int cell = (row + k / cols) * gw + col + k % cols;
+                const float u = grid[cell * channels + c];
+                const float v = grid[cell * channels + c + 32];
+                if (!__all_sync(mask, isfinite(u) && isfinite(v))) continue;
+                if (!__any_sync(mask, u != 0.f || v != 0.f)) continue;
+                lo += vote * u;
+                hi += vote * v;
+                total += vote;
+            }
+            if (total > 0.f) {
+                const int g = batch.id[j];
+                if (c == 0) atomicAdd(weights + g, total);
+                atomicAdd(sums + g * channels + c, lo);
+                atomicAdd(sums + g * channels + c + 32, hi);
+            }
+        }
+        base += count;
+    }
+}
+
+std::vector<Tensor> features(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins,
+                             const Tensor &xy, const Tensor &z, const Tensor &conics,
+                             const Tensor &opacity, const Tensor &depth, const Tensor &grid) {
+    check(z, xy, at::kFloat);
+    check(depth, xy, at::kFloat);
+    check(grid, xy, at::kFloat);
+    TORCH_CHECK(z.numel() == xy.size(0) && z.numel() <= INT_MAX / channels,
+                "Expected one axial depth per Gaussian");
+    TORCH_CHECK(depth.dim() == 2 && depth.size(0) == h && depth.size(1) == w,
+                "Expected HxW observation depth");
+    TORCH_CHECK(grid.dim() == 3 && grid.size(2) == channels && grid.numel() <= INT_MAX &&
+                grid.size(0) > 0 && grid.size(0) <= h && grid.size(1) > 0 && grid.size(1) <= w,
+                "Expected a nonempty HgxWgx64 feature grid within the image");
+    c10::cuda::CUDAGuard guard(xy.device());
+    // Reuse the tracking scene's float4 layout and sorted batch loader.
+    auto rgbz = z.view({-1, 1}).expand({-1, 4}).contiguous();
+    auto s = scene(h, w, ids, bins, xy, conics, rgbz, opacity);
+    auto sums = at::zeros({s.points, channels}, xy.options());
+    auto weights = at::zeros({s.points}, xy.options());
+    if (s.points && s.intersections) {
+        const dim3 tiles((w + side - 1) / side, (h + side - 1) / side);
+        accumulate_features<<<tiles, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+            s, h, w, depth.data_ptr<float>(), grid.size(0), grid.size(1), grid.data_ptr<float>(),
+            sums.data_ptr<float>(), weights.data_ptr<float>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {sums, weights};
+}
+
 template<bool mapping>
 std::vector<Tensor> backward(
     const Tensor &ids, const Tensor &bins, const Tensor &xy, const Tensor &conics,
@@ -501,6 +615,7 @@ Tensor projection_backward(const Tensor &xyz, const Tensor &cov, const Tensor &r
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("features", &features);
     m.def("projection_backward", &projection_backward);
     m.def("forward", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
           const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
