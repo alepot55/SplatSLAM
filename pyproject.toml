@@ -3,26 +3,45 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "gaussian_splatting_slam"
-version = "1.0.0"
-description = "Rooms rebuilt from ordinary video as 3D Gaussians, on Nerfstudio's splatfacto"
+name = "splatslam"
+version = "2.0.0"
+description = "RGB-D SLAM with a map of 3D Gaussians: camera tracking on the CPU, rolling shutter included"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 license = { file = "LICENSE" }
 authors = [{ name = "Alessandro Potenza" }]
-
-# Later releases of Nerfstudio changed the functions this code calls.
 dependencies = [
-    "nerfstudio==1.0.1",
-    "numpy<2",
+    "numpy",
+    "scipy>=1.10",
+    "opencv-python-headless>=4.8",
 ]
+
+[project.optional-dependencies]
+map = ["torch>=2.1", "gsplat>=1.5"]
+dev = ["pytest", "ruff"]
+# The code of the thesis. Later releases of Nerfstudio changed the functions it calls.
+thesis = ["nerfstudio==1.0.1", "numpy<2"]
+
+[project.scripts]
+splatslam = "splatslam.cli:main"
 
 [project.urls]
 Homepage = "https://alepot55.github.io/alepot55/projects/slam-gaussian-splatting/"
 Repository = "https://github.com/alepot55/SplatSLAM"
 
 [tool.setuptools.packages.find]
-include = ["gaussian_splatting_slam*"]
+include = ["splatslam*", "gaussian_splatting_slam*"]
 
 [project.entry-points.'nerfstudio.method_configs']
 my-method = 'gaussian_splatting_slam.config:Method'
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+extend-exclude = ["gaussian_splatting_slam"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B905"]

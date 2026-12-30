@@ -1,0 +1,141 @@
+"""`splatslam run FOLDER`: tracks the camera, builds the map, writes both and, where there is a ground truth, the error."""
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+from .data import load
+from .evaluate import ate, write_tum
+from .geometry import inverse
+from .tracker import Settings, Tracker
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="splatslam", description=__doc__)
+    sub = p.add_subparsers(dest="command", required=True)
+    r = sub.add_parser("run", help="track the camera and build the map of a recorded RGB-D video")
+    r.add_argument("folder", type=Path, help="a sequence of TUM RGB-D or Replica")
+    r.add_argument("--out", type=Path, default=Path("outputs"), help="where to write (default: outputs/)")
+    r.add_argument("--no-map", action="store_true", help="only the path of the camera: needs neither a GPU nor PyTorch")
+    r.add_argument("--no-loops", action="store_true", help="do not correct the drift at places seen before")
+    r.add_argument("--frames", type=int, help="stop after so many frames")
+    r.add_argument("--live-steps", type=int, default=30, help="training steps after each keyframe (default: 30)")
+    r.add_argument("--final-steps", type=int, default=7000, help="training steps at the end (default: 7000)")
+    r.add_argument("--device", default="cuda")
+    r.add_argument("--seed", type=int, default=0)
+    return p
+
+
+def run(a):
+    seq = load(a.folder).cut(stop=a.frames)
+    if len(seq) == 0:
+        raise ValueError(f"{a.folder} has no frame with both a picture and a depth")
+    tracker = Tracker(seq.camera, Settings(loops=not a.no_loops))
+    mapper = None
+    if not a.no_map:
+        try:
+            import torch
+
+            from .mapper import Mapper, MapSettings
+        except ImportError as e:
+            raise ValueError("the map needs PyTorch: pip install 'splatslam[map]', or add --no-map") from e
+        if a.device.startswith("cuda") and not torch.cuda.is_available():
+            raise ValueError("no NVIDIA GPU found: the map needs one. With --no-map only the camera is tracked")
+        torch.manual_seed(a.seed)
+        settings = MapSettings(live_steps=a.live_steps, final_steps=a.final_steps, seed=a.seed)
+        mapper = Mapper(seq.camera, settings, a.device)
+
+    clock = {"read": 0.0, "track": 0.0, "map": 0.0}
+    for i in range(len(seq)):
+        t0 = time.perf_counter()
+        t, rgb, depth = seq[i]
+        t1 = time.perf_counter()
+        before = len(tracker.keyframes)
+        tracker.track(rgb, depth)
+        t2 = time.perf_counter()
+        if mapper and len(tracker.keyframes) > before:
+            if len(mapper.views):
+                mapper.move([k.T for k in tracker.keyframes[:-1]])
+            mapper.add(rgb, depth, tracker.keyframes[-1].T, t)
+            mapper.live()
+        t3 = time.perf_counter()
+        for k, d in zip(clock, (t1 - t0, t2 - t1, t3 - t2)):
+            clock[k] += d
+        if (i + 1) % 100 == 0 or i + 1 == len(seq):
+            print(f"frame {i + 1} of {len(seq)}, {len(tracker.keyframes)} keyframes, {len(tracker.loops)} loops", file=sys.stderr)
+
+    out = a.out / seq.name
+    out.mkdir(parents=True, exist_ok=True)
+    online = tracker.online_poses()
+    tracker.adjust_all()
+    poses = tracker.poses()
+    write_tum(out / "trajectory.txt", seq.times, poses)
+    write_tum(out / "trajectory-online.txt", seq.times, online)
+    report = {
+        "sequence": seq.name,
+        "frames": len(seq),
+        "keyframes": len(tracker.keyframes),
+        "loops": len(tracker.loops),
+        "frames_lost": sum(not f.tracked for f in tracker.frames),
+        "tracking_fps": len(seq) / clock["track"],
+        "mapping_seconds": clock["map"],
+        "cpus": os.cpu_count(),
+    }
+    if seq.truth:
+        report["ate"] = ate(seq.times, poses, seq.truth)
+        report["ate_online"] = ate(seq.times, online, seq.truth)
+    if mapper:
+        t0 = time.perf_counter()
+        mapper.move([k.T for k in tracker.keyframes])
+        mapper.refine(report=lambda i, loss, n: print(f"step {i}, loss {loss:.4f}, {n} Gaussians", file=sys.stderr))
+        report["final_seconds"] = time.perf_counter() - t0
+        report["gaussians"] = len(mapper)
+        report["pictures"] = pictures(seq, mapper, inverse(poses), {f.frame for f in tracker.keyframes})
+        mapper.save_ply(out / "map.ply")
+    (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+    return report
+
+
+def pictures(seq, mapper, poses, keyframes, step=5):
+    """How close the map is to the video, on one frame in `step`: apart, the frames the map was trained on and the others."""
+    import torch
+
+    from .mapper import psnr, ssim
+
+    found = {"trained": [], "unseen": []}
+    with torch.no_grad():
+        for i in range(0, len(seq), step):
+            t, rgb, depth = seq[i]
+            v = mapper.view(rgb, depth, poses[i], t)
+            made = mapper.picture(v.T, t)
+            used = v.depth >= 0
+            truth = v.rgb.float() / 255
+            m = used[..., None].float()
+            depth_error = float("nan")
+            known = v.depth > 0
+            if known.any():
+                depth_error = float((mapper.render(v.T).depth[known] - v.depth[known]).abs().mean() * 100)
+            found["trained" if i in keyframes else "unseen"].append(
+                [psnr(made, truth, used), float(ssim(made * m, truth * m)), depth_error]
+            )
+    every = found["trained"] + found["unseen"]
+    names = ("psnr", "ssim", "depth_l1_cm")
+    return {k: dict(zip(names, np.nanmean(v, 0).tolist()), count=len(v)) for k, v in (*found.items(), ("all", every)) if v}
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
+    try:
+        run(a)
+    except (ValueError, FileNotFoundError) as e:
+        sys.exit(f"splatslam: {e}")
+
+
+if __name__ == "__main__":
+    main()
