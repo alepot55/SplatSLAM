@@ -6,6 +6,8 @@ import torch
 from gsplat._torch_impl import quat_to_rotmat
 from scipy.spatial import cKDTree
 
+from .tracking_raster import constants
+
 
 @torch.no_grad()
 def adaptive_scales(points, depth, grid_scales):
@@ -47,7 +49,7 @@ class DensityControl:
         total = xy.grad
         if depth_xy is not None and depth_xy.grad is not None:
             total = total + depth_xy.grad
-        grad = (total * xy.new_tensor([width * 0.5, height * 0.5])).norm(dim=-1)
+        grad = (total * constants((width * 0.5, height * 0.5), xy.device)).norm(dim=-1)
         self.stats[:, 0] += torch.where(visible, grad, 0.0)
         self.stats[:, 1] += visible
         self.stats[:, 2] = torch.maximum(self.stats[:, 2], radii.float())

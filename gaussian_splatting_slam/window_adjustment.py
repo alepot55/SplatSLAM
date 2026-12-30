@@ -6,17 +6,28 @@ from scipy.spatial.transform import Rotation
 
 from .raster_tracking import FrozenMap, camera_increment
 from .tracking_loss import apply_exposure
+from .tracking_raster import pinhole
+
+
+def _observation(sample):
+    """Prepare the targets of a view once while it stays in the active window."""
+    if "observed" not in sample:
+        target = sample["image"].float() / 255
+        depth = sample["depth_image"]
+        valid = torch.isfinite(depth) & (depth > 0.01)
+        if not sample.get("supervised"):
+            if not valid.any():
+                raise ValueError("Mapping requires valid predicted depth")
+            sample["supervised"] = True
+        sample["observed"] = target, target.sum(-1, keepdim=True) > 0.01, depth, valid
+    return sample["observed"]
 
 
 def rgbd_losses(rgb, z, sample):
     """MonoGS mapping objective, with accumulated axial depth before normalization."""
-    target = sample["image"].float() / 255
-    depth = sample["depth_image"]
-    valid = torch.isfinite(depth) & (depth > 0.01)
-    if not valid.any():
-        raise ValueError("Mapping requires valid predicted depth")
+    target, lit, depth, valid = _observation(sample)
     rgb = apply_exposure(rgb, sample.get("exposure"))
-    photo = (rgb - target).abs() * (target.sum(-1, keepdim=True) > 0.01)
+    photo = (rgb - target).abs() * lit
     geometry = torch.where(valid, z - depth, 0).abs()
     return dict(main_loss=0.9 * photo.mean(), depth_loss=0.1 * geometry.mean())
 
@@ -27,7 +38,7 @@ class LocalPose:
     def __init__(self, view, sample):
         self.view = view
         self.sample = sample
-        self.intrinsics = [x.item() for x in (view.fx, view.fy, view.cx, view.cy)]
+        self.intrinsics = pinhole(view)[:4]
         c2w = view.camera_to_worlds[0]
         self.axes = c2w.new_tensor([1, -1, -1, 1])
         self.pose = torch.eye(4, device=c2w.device, dtype=c2w.dtype)
@@ -57,12 +68,10 @@ class LocalPose:
         )
 
     @torch.no_grad()
-    def retract(self):
-        twist = torch.cat((self.rotation, self.translation)).cpu().double().numpy()
+    def retract(self, twist, matrix):
         if not np.isfinite(twist).all():
             raise RuntimeError("Non-finite local camera increment")
         dr, dt = camera_increment(twist)
-        matrix = self.pose.cpu().double().numpy()
         axes = Rotation.from_matrix(matrix[:3, :3]) * dr.inv()
         matrix[:3, :3] = axes.as_matrix()
         matrix[:3, 3] -= axes.apply(dt)
@@ -109,8 +118,13 @@ class WindowAdjustment:
                 pose.backward(model, near_plane)
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
-        for pose in self.poses.values():
-            pose.retract()
+        if self.poses:
+            # One host read for all active cameras.
+            poses = list(self.poses.values())
+            rows = [torch.cat((p.rotation, p.translation, p.pose.view(-1))) for p in poses]
+            rows = torch.stack(rows).detach().cpu().double().numpy()
+            for pose, row in zip(poses, rows):
+                pose.retract(row[:6], row[6:].reshape(4, 4))
 
     def finish(self):
         updates = {}

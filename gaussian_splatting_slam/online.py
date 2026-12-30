@@ -356,6 +356,7 @@ class OnlineMapper:
         if self.rgbd_preset:
             # Sample from every past keyframe without parking the entire video on the GPU.
             view, sample = old
+            sample.pop("observed", None)
             self.history.append(
                 (
                     view,

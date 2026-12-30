@@ -1,7 +1,34 @@
 """Fused RGB and metric-depth compositing for camera tracking and joint mapping."""
 
+import math
+from functools import lru_cache
+
 import torch
 from gsplat.utils import compute_cumulative_intersects, map_gaussian_to_intersects
+
+
+def pinhole(view):
+    """Return fx, fy, cx, cy, height and width, read from the device once per view."""
+    values = view.__dict__.get("_pinhole")
+    if values is None:
+        fields = torch.stack([x.double().view(()) for x in (view.fx, view.fy, view.cx, view.cy)])
+        size = torch.stack([x.view(()) for x in (view.height, view.width)])
+        values = view.__dict__["_pinhole"] = (*fields.tolist(), *map(int, size.tolist()))
+    return values
+
+
+@lru_cache(maxsize=16)
+def constants(values, device):
+    """Keep small constant tensors on the device instead of sending them for every view."""
+    return torch.tensor(values, dtype=torch.float32, device=device)
+
+
+@lru_cache(maxsize=16)
+def projection(fx, fy, height, width, device):
+    from nerfstudio.models.splatfacto import projection_matrix
+
+    fov = 2 * math.atan(width / (2 * fx)), 2 * math.atan(height / (2 * fy))
+    return projection_matrix(0.001, 1000, *fov, device)
 
 
 def _bins(xy, sort_depth, radii, hits, height, width):
@@ -24,30 +51,24 @@ def _bins(xy, sort_depth, radii, hits, height, width):
 
 def _project_tiles(model, camera, near_plane):
     from gsplat.project_gaussians import project_gaussians
-    from nerfstudio.models.splatfacto import projection_matrix
-    import math
 
     xyz = model.means
     c2w = camera.camera_to_worlds[0]
-    h, w = int(camera.height.item()), int(camera.width.item())
-    fx, fy = camera.fx.item(), camera.fy.item()
+    fx, fy, cx, cy, h, w = pinhole(camera)
     view = torch.eye(4, device=xyz.device)
-    view[:3, :3] = (c2w[:, :3] * xyz.new_tensor([1, -1, -1])).T
+    view[:3, :3] = (c2w[:, :3] * constants((1, -1, -1), xyz.device)).T
     view[:3, 3] = -view[:3, :3] @ c2w[:, 3]
-    proj = projection_matrix(
-        0.001, 1000, 2 * math.atan(w / (2 * fx)), 2 * math.atan(h / (2 * fy)), xyz.device
-    )
     xy, z, radii, conics, hits, _ = project_gaussians(
         xyz,
         model.scales.exp(),
         1,
         torch.nn.functional.normalize(model.quats),
         view[:3],
-        proj @ view,
+        projection(fx, fy, h, w, xyz.device) @ view,
         fx,
         fy,
-        camera.cx.item(),
-        camera.cy.item(),
+        cx,
+        cy,
         h,
         w,
         ((w + 15) // 16, (h + 15) // 16, 1),
