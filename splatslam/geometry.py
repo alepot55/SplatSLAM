@@ -19,7 +19,8 @@ class Camera:
     width: int
     height: int
     distortion: tuple = ()  # k1 k2 p1 p2 k3, as OpenCV
-    depth_noise: float = 0.007  # standard deviation of the depth at one metre; it grows with the square
+    depth_noise: float = 0.01  # standard deviation of the depth at one metre; it grows with the square
+    readout: float = 0.0  # share of the time between two frames in which a rolling shutter reads the rows
 
     @property
     def K(self):

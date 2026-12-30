@@ -73,7 +73,13 @@ class Tracker:
             self.frames.append(Frame(0, np.eye(4), np.eye(4)))
             return self.T
         s = self.settings
-        T, pt = self._locate(kp, self._guess(kp))
+        raw = kp
+        guess = self._guess(kp)
+        if self.camera.readout:
+            for _ in range(2):
+                kp = self._still(raw, se3_log(guess @ inverse(self.T)))
+                guess = self._guess(kp)
+        T, pt = self._locate(kp, guess)
         self.last = kp
         ok = (pt >= 0).sum() >= s.min_inliers
         if not ok:
@@ -93,6 +99,17 @@ class Tracker:
         k = self.reference
         self.frames.append(Frame(k, self.T @ inverse(self.keyframes[k].T), self.T, bool(ok)))
         return self.T
+
+    def _still(self, kp, step):
+        """The keypoints where a camera that takes the whole picture at once would have them. A rolling shutter reads
+        the rows one after the other, and `step` says how the camera moves meanwhile."""
+        c = self.camera
+        z = np.where(kp.z > 0, kp.z, np.median(kp.z[kp.z > 0]) if (kp.z > 0).any() else 1.0)
+        late = (kp.uv[:, 1] / c.height - 0.5) * c.readout
+        back = se3_exp(-late[:, None] * step)
+        P = np.einsum("nij,nj->ni", back[:, :3, :3], c.back_project(kp.uv, z)) + back[:, :3, 3]
+        uv = np.stack([c.fx * P[:, 0] / P[:, 2] + c.cx, c.fy * P[:, 1] / P[:, 2] + c.cy], 1)
+        return Keypoints(uv, np.where(kp.z > 0, P[:, 2], 0.0), kp.sigma, kp.desc)
 
     def _guess(self, kp):
         """The pose from the frame before alone. Its matches are looked for in the whole image, so that a sudden turn

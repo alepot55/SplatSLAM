@@ -9,11 +9,15 @@ import numpy as np
 from .geometry import Camera, rotation
 
 # The calibration of each TUM camera, from the page of the dataset. fr3 images are already undistorted.
+# The readout is ours: these cameras read the picture row by row, see docs/tracking.md.
+READOUT = 0.6
 TUM_CAMERAS = {
-    "freiburg1": Camera(517.3, 516.5, 318.6, 255.3, 640, 480, (0.2624, -0.9531, -0.0054, 0.0026, 1.1633)),
-    "freiburg2": Camera(520.9, 521.0, 325.1, 249.7, 640, 480, (0.2312, -0.7849, -0.0033, -0.0001, 0.9172)),
-    "freiburg3": Camera(535.4, 539.2, 320.1, 247.6, 640, 480),
+    "freiburg1": Camera(517.3, 516.5, 318.6, 255.3, 640, 480, (0.2624, -0.9531, -0.0054, 0.0026, 1.1633), readout=READOUT),
+    "freiburg2": Camera(520.9, 521.0, 325.1, 249.7, 640, 480, (0.2312, -0.7849, -0.0033, -0.0001, 0.9172), readout=READOUT),
+    "freiburg3": Camera(535.4, 539.2, 320.1, 247.6, 640, 480, readout=READOUT),
 }
+# Units of the depth images in a metre. The page of the dataset says 5000 for all; ORB-SLAM2 found that fr2 needs 5208.
+TUM_DEPTH = {"freiburg1": 5000.0, "freiburg2": 5208.0, "freiburg3": 5000.0}
 REPLICA_CAMERA = Camera(600.0, 600.0, 599.5, 339.5, 1200, 680, depth_noise=0.0005)
 
 
@@ -46,8 +50,8 @@ def _rows(path):
 
 def load_tum(folder, max_gap=0.02):
     folder = Path(folder)
-    camera = next((c for k, c in TUM_CAMERAS.items() if k in folder.name), None)
-    if camera is None:
+    which = next((k for k in TUM_CAMERAS if k in folder.name), None)
+    if which is None:
         raise ValueError(f"no known calibration for {folder.name}: the name must hold one of {list(TUM_CAMERAS)}")
     rgb, depth = _rows(folder / "rgb.txt"), _rows(folder / "depth.txt")
     dt = [float(r[0]) for r in depth]
@@ -65,7 +69,7 @@ def load_tum(folder, max_gap=0.02):
         poses = np.tile(np.eye(4), (len(g), 1, 1))
         poses[:, :3, 3], poses[:, :3, :3] = g[:, 1:4], rotation(g[:, 4:8])
         truth = (g[:, 0], poses)
-    return Sequence(folder.name, camera, times, a, b, 5000.0, truth)
+    return Sequence(folder.name, TUM_CAMERAS[which], times, a, b, TUM_DEPTH[which], truth)
 
 
 def load_replica(folder):
