@@ -1,0 +1,13 @@
+{
+  "note": "Absolute trajectory error on TUM RGB-D in centimetres, copied from the papers. null: not given there.",
+  "sequences": ["fr1_desk", "fr1_desk2", "fr1_room", "fr2_xyz", "fr3_long_office_household"],
+  "methods": [
+    {"name": "SplaTAM", "map": "Gaussians", "ate": [3.35, 6.54, 11.13, 1.24, 5.16], "source": "https://arxiv.org/abs/2312.02126"},
+    {"name": "MonoGS", "map": "Gaussians", "ate": [1.59, 7.03, 8.55, 1.44, 1.49], "source": "https://arxiv.org/abs/2603.09673"},
+    {"name": "LoopSplat", "map": "Gaussians", "ate": [2.08, 3.54, 6.24, 1.58, 3.22], "source": "https://arxiv.org/abs/2603.09673"},
+    {"name": "LightSplat", "map": "Gaussians", "ate": [2.02, 3.90, 5.29, 1.91, 3.54], "source": "https://arxiv.org/abs/2609.07274"},
+    {"name": "VarSplat", "map": "Gaussians", "ate": [1.80, 3.40, 6.05, 1.41, 3.36], "source": "https://arxiv.org/abs/2603.09673"},
+    {"name": "GO-SLAM", "map": "neural", "ate": [1.50, null, 4.64, 0.60, 1.30], "source": "https://arxiv.org/abs/2603.09673"},
+    {"name": "ORB-SLAM2", "map": "sparse points", "ate": [1.60, 2.20, 4.70, 0.40, 1.00], "source": "https://arxiv.org/abs/2312.02126"}
+  ]
+}
