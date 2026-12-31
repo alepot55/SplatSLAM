@@ -7,7 +7,9 @@
     {"name": "LoopSplat", "map": "Gaussians", "ate": [2.08, 3.54, 6.24, 1.58, 3.22], "source": "https://arxiv.org/abs/2603.09673"},
     {"name": "LightSplat", "map": "Gaussians", "ate": [2.02, 3.90, 5.29, 1.91, 3.54], "source": "https://arxiv.org/abs/2609.07274"},
     {"name": "VarSplat", "map": "Gaussians", "ate": [1.80, 3.40, 6.05, 1.41, 3.36], "source": "https://arxiv.org/abs/2603.09673"},
+    {"name": "Photo-SLAM", "map": "Gaussians", "ate": [2.6, 2.77, 6.95, 0.3, 1.0], "source": "https://arxiv.org/abs/2609.25746"},
     {"name": "GO-SLAM", "map": "neural", "ate": [1.50, null, 4.64, 0.60, 1.30], "source": "https://arxiv.org/abs/2603.09673"},
-    {"name": "ORB-SLAM2", "map": "sparse points", "ate": [1.60, 2.20, 4.70, 0.40, 1.00], "source": "https://arxiv.org/abs/2312.02126"}
+    {"name": "ORB-SLAM2", "map": "sparse points", "ate": [1.60, 2.20, 4.70, 0.40, 1.00], "source": "https://arxiv.org/abs/2312.02126"},
+    {"name": "ORB-SLAM3", "map": "sparse points", "ate": [1.7, 2.23, 6.47, 0.4, 1.7], "source": "https://arxiv.org/abs/2609.25746"}
   ]
 }

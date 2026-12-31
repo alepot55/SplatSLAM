@@ -19,8 +19,6 @@ dependencies = [
 [project.optional-dependencies]
 map = ["torch>=2.1", "gsplat>=1.5"]
 dev = ["pytest", "ruff"]
-# The code of the thesis. Later releases of Nerfstudio changed the functions it calls.
-thesis = ["nerfstudio==1.0.1", "numpy<2"]
 
 [project.scripts]
 splatslam = "splatslam.cli:main"

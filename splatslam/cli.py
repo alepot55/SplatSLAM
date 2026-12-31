@@ -26,7 +26,8 @@ def parser():
     r.add_argument("--no-loops", action="store_true", help="do not correct the drift at places seen before")
     r.add_argument("--readout", type=float, help="share of the frame time a rolling shutter takes, 0 for none")
     r.add_argument("--depth-scale", type=float, help="units of the depth images in a metre, in place of the known ones")
-    r.add_argument("--frames", type=int, help="stop after so many frames")
+    r.add_argument("--start", type=int, default=0, help="skip so many frames at the beginning")
+    r.add_argument("--frames", type=int, help="read only so many frames")
     r.add_argument("--live-steps", type=int, default=30, help="training steps after each keyframe (default: 30)")
     r.add_argument("--final-steps", type=int, default=7000, help="training steps at the end (default: 7000)")
     r.add_argument("--device", default="cuda")
@@ -35,7 +36,7 @@ def parser():
 
 
 def run(a):
-    seq = load(a.folder).cut(stop=a.frames)
+    seq = load(a.folder).cut(a.start, a.start + a.frames if a.frames else None)
     if len(seq) == 0:
         raise ValueError(f"{a.folder} has no frame with both a picture and a depth")
     if a.depth_scale:

@@ -9,7 +9,7 @@ import numpy as np
 from .geometry import Camera, rotation
 
 # The calibration of each TUM camera, from the page of the dataset. fr3 images are already undistorted.
-# The readout is ours: these cameras read the picture row by row, see docs/tracking.md.
+# The readout is measured here, not in that page: these cameras read the picture row by row, see docs/tracking.md.
 READOUT = 0.6
 TUM_CAMERAS = {
     "freiburg1": Camera(517.3, 516.5, 318.6, 255.3, 640, 480, (0.2624, -0.9531, -0.0054, 0.0026, 1.1633), readout=READOUT),

@@ -1,0 +1,8 @@
+{
+  "note": "Absolute trajectory error in centimetres, after the global adjustment, of five runs of `splatslam run --no-map --start N`, N from 0 to 4. The tracker is deterministic: starting one frame later changes every keyframe after it.",
+  "fr1_desk": [1.36, 1.38, 1.32, 1.35, 1.35],
+  "fr1_desk2": [1.89, 1.71, 2.01, 1.99, 2.07],
+  "fr1_room": [2.29, 2.54, 2.31, 2.47, 2.35],
+  "fr2_xyz": [0.62, 0.62, 0.63, 0.62, 0.63],
+  "fr3_long_office_household": [1.05, 1.03, 1.04, 1.09, 0.97]
+}

@@ -1,0 +1,97 @@
+# The thesis of 2024
+
+Rebuilds a room from ordinary video as a cloud of 3D Gaussians, with no depth sensor. A bachelor's thesis (Honours Programme, Sapienza University of Rome, 2024), built on `splatfacto`, the Gaussian Splatting method of [Nerfstudio](https://docs.nerf.studio/). The code is in `gaussian_splatting_slam/`.
+
+## Try it
+
+You need an NVIDIA GPU, Python 3.10 and the CUDA 11.8 toolkit: `gsplat` compiles its kernels on the first run, so `nvcc` has to be on the path.
+
+```bash
+pip install torch==2.1.2+cu118 torchvision==0.16.2+cu118 nerfstudio==1.0.1 "numpy<2" \
+  --extra-index-url https://download.pytorch.org/whl/cu118
+
+git clone https://github.com/alepot55/SplatSLAM.git
+cd SplatSLAM
+pip install --no-deps -e .
+```
+
+`--no-deps` leaves the versions of the first command as they are. Keep them. Later releases of Nerfstudio changed the functions this code calls.
+
+Then film a room and train on the video. `ns-process-data` finds the camera positions, and needs COLMAP and `ffmpeg` installed:
+
+```bash
+ns-process-data video --data room.mp4 --output-dir data/room
+ns-train gaussian_splatting_slam --data data/room
+```
+
+The terminal prints the address of the viewer. The map is saved under `outputs/room/`, and opens again with `ns-viewer --load-config` and the path of its `config.yml`. A capture from Polycam or Record3D works in place of the video, with `ns-process-data polycam` or `record3d`.
+
+## What the map is made of
+
+<p><picture><source media="(min-width: 768px)" srcset="../.github/readme/gaussians-row.webp"><img src="../.github/readme/gaussians.webp" width="100%" alt="The same view of the living room four times: a blur, rough shapes, a soft picture, and the sharp rendered view"></picture></p>
+
+One view of the room, redrawn for this page with 8, 128 and 1,200 flat Gaussians, then the view as the map renders it. A Gaussian is a soft ellipse with a position, a shape, a colour and an opacity. The map holds them in three dimensions, with a colour that changes with the viewpoint.
+
+Training renders the map from the position of a frame, compares the two pictures and corrects the Gaussians. Where the map is too coarse, it adds new ones.
+
+## What it does not do
+
+- **It is not live.** All the frames and their camera positions have to be there before training, which takes them in random order.
+- **It does not track the camera.** `tracker.py` gives each frame a pose offset, but no optimiser receives it, so the camera positions stay the ones it was given.
+- **It turns no frame away by default.** The overlap test gives two identical views a score of 0.5, and the threshold is 0.8. With `--pipeline.covisibility-threshold 0.4`, a frame is used only if it overlaps less than 80 percent with each of the last ten. If no frame passes, training waits forever.
+- **It has no quality numbers.** It was tried on videos of a living room, a room and a kitchen, and the results were judged by eye.
+
+<p><img src="../.github/readme/column.webp" width="640" alt="Left, a white column torn into streaks. Right, the same column with clean edges"></p>
+
+The same column, two seconds apart in the clip: torn from one viewpoint, whole from the other.
+
+## Reference
+
+<details>
+<summary>Options</summary>
+
+- `--max-num-iterations`, default 60,000: training steps
+- `--pipeline.max-window`, default 10: how many recent frames a new one is compared with
+- `--pipeline.covisibility-threshold`, default 0.8: the score at which a frame is turned away. Scores go from 0 to 0.5.
+- `--pipeline.model.warmup-length`, default 1,000: steps before Gaussians are added or removed
+- `--pipeline.model.refine-every`, default 199: a round of adding and removing at each multiple of this number, on odd steps only. An even number turns the rounds off.
+
+The options of `splatfacto` work too. `ns-train gaussian_splatting_slam --help` lists them all.
+
+</details>
+
+<details>
+<summary>What changes from splatfacto</summary>
+
+| | `splatfacto` 1.0.1 | here |
+| --- | --- | --- |
+| training steps | 30,000 | 60,000 |
+| Gaussians added and removed | every 100 steps, after 500 | every 398 steps, after 1,000 |
+| learning rate of the positions, at the start | 0.00016 | 0.000016 |
+| choice of the frame | random | random, then the overlap test |
+
+| file | what is in it |
+| --- | --- |
+| `config.py` | the method that `ns-train` finds, with its defaults |
+| `pipeline.py` | the window of ten frames and the choice of the next one |
+| `model.py` | the overlap between two views, and steps that alternate between mapping and tracking |
+| `tracker.py` | the pose offset of each frame |
+
+</details>
+
+<details>
+<summary>The three rooms, as videos</summary>
+
+Living room
+
+<video src="https://github.com/alessandro-potenza/Gaussian_Splatting_SLAM/assets/61759069/91978c1e-f757-4e60-9f89-8a4325a594fb" controls width="100%"></video>
+
+Room
+
+<video src="https://github.com/alessandro-potenza/Gaussian_Splatting_SLAM/assets/61759069/3873ef02-11ca-4fdb-bbb8-a02bf7c55339" controls width="100%"></video>
+
+Kitchen
+
+<video src="https://github.com/alessandro-potenza/Gaussian_Splatting_SLAM/assets/61759069/efa44483-a665-41ca-8e2f-37018e24aff4" controls width="100%"></video>
+
+</details>
