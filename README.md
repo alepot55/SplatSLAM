@@ -20,6 +20,8 @@ Nine seconds inside the map of a living room, from the first version of the proj
 
 Mean error of the path on the five TUM RGB-D videos that papers on Gaussian SLAM report, in centimetres. Lower is better. SplatSLAM is the mean of five runs on a CPU, slower than real time; the numbers of the others come from published papers. [Every video, what differs between the systems, and how to run it again](docs/tracking.md).
 
+On the eight rendered rooms of Replica the mean is 0.14 cm, level with the best published (0.15).
+
 ![The path of the camera in fr1/room seen from above, drawn on the ground truth. Without the correction the error is 4.6 cm, with it 2.3 cm](docs/fr1-room.svg)
 
 A Kinect reads each picture row by row while the camera moves, so the bottom of a picture is seen from another place than the top. SplatSLAM moves every keypoint to where it would be in a picture taken all at once. The papers of the other systems in the table do not mention such a correction.
@@ -63,7 +65,7 @@ splatslam run data/rgbd_dataset_freiburg1_desk
 
 - **It needs a depth image for every picture.** A phone video alone is not enough.
 - **The map has no published numbers.** It is tested on small synthetic scenes; its measures on TUM RGB-D and Replica are still to be made.
-- **It is not real time.** The tracker reads 7 to 10 frames a second on four CPU cores.
+- **It is not real time.** The tracker reads about 22 frames a second on four CPU cores; the videos have 30.
 - **It reads recorded videos**, in the formats of TUM RGB-D and Replica, not a live camera.
 
 For a live system with ROS 2 that estimates the depth from colour images, see [RGBD-3DGS-SLAM](https://github.com/jagennath-hari/RGBD-3DGS-SLAM) by Jagennath Hari, which grew from the first version of this project.

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 from .features import Detector, Keypoints, Places, match, match_near
 from .geometry import inverse, se3_exp, se3_log
@@ -64,9 +65,9 @@ class Tracker:
 
     # ---- one frame
 
-    def track(self, rgb, depth):
-        """Reads a frame and returns its pose, world to camera."""
-        kp = self.detect(rgb, depth)
+    def track(self, rgb, depth, keypoints=None):
+        """Reads a frame and returns its pose, world to camera. `keypoints` are its keypoints, if already found."""
+        kp = self.detect(rgb, depth) if keypoints is None else keypoints
         if not self.keyframes:
             self._insert(kp, np.eye(4), np.full(len(kp), -1))
             self.T, self.last = np.eye(4), kp
@@ -74,11 +75,13 @@ class Tracker:
             return self.T
         s = self.settings
         raw = kp
-        guess = self._guess(kp)
+        known = np.flatnonzero(self.last.z > 0)
+        i, j = match(self.last.desc[known], kp.desc)
+        guess = self._guess(kp, known[i], j)
         if self.camera.readout:
             for _ in range(2):
                 kp = self._still(raw, se3_log(guess @ inverse(self.T)))
-                guess = self._guess(kp)
+                guess = self._guess(kp, known[i], j)
         T, pt = self._locate(kp, guess)
         self.last = kp
         ok = (pt >= 0).sum() >= s.min_inliers
@@ -111,14 +114,13 @@ class Tracker:
         uv = np.stack([c.fx * P[:, 0] / P[:, 2] + c.cx, c.fy * P[:, 1] / P[:, 2] + c.cy], 1)
         return Keypoints(uv, np.where(kp.z > 0, P[:, 2], 0.0), kp.sigma, kp.desc)
 
-    def _guess(self, kp):
-        """The pose from the frame before alone. Its matches are looked for in the whole image, so that a sudden turn
-        does not matter; matches looked for around a guess agree with the guess, right or wrong."""
+    def _guess(self, kp, i, j):
+        """The pose from the frame before alone, whose keypoints i are the keypoints j of this one. Those matches come
+        from the whole image, so that a sudden turn does not matter; matches looked for around a guess agree with the
+        guess, right or wrong."""
         a = self.last
-        known = np.flatnonzero(a.z > 0)
-        i, j = match(a.desc[known], kp.desc)
         if len(i) >= 20:
-            X = self.camera.back_project(a.uv[known[i]], a.z[known[i]])
+            X = self.camera.back_project(a.uv[i], a.z[i])
             step, ok = refine_pose(self.camera, np.eye(4), X, kp.uv[j], kp.z[j], kp.sigma[j])
             if ok.sum() < max(20, 0.4 * len(i)):
                 step, ok = self._pnp(X, kp, j)
@@ -149,9 +151,8 @@ class Tracker:
         if len(see) == 0:
             return np.zeros((2, 0), int)
         radius = radius * c.width / 640
-        pairs = kp.tree.query_ball_point(np.stack([u[see], v[see]], 1), radius)
-        i = np.repeat(np.arange(len(see)), [len(p) for p in pairs])
-        j = np.fromiter((q for p in pairs for q in p), int, len(i))
+        near = cKDTree(np.stack([u[see], v[see]], 1)).sparse_distance_matrix(kp.tree, radius, output_type="ndarray")
+        i, j = near["i"], near["j"]
         z = P[see, 2][i]
         ok = (kp.z[j] == 0) | (np.abs(z - kp.z[j]) < 0.15 * z)
         i, j = match_near(self.desc[points[see]], kp.desc, (i[ok], j[ok]))

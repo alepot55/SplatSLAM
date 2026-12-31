@@ -1,6 +1,6 @@
 """Draws docs/fr1-room.svg: the path of the camera seen from above, with and without the readout, on the ground truth.
 
-    python benchmarks/plot.py outputs outputs-without data/rgbd_dataset_freiburg1_room
+python benchmarks/plot.py outputs outputs-without data/rgbd_dataset_freiburg1_room
 """
 
 import sys
@@ -34,7 +34,9 @@ def panel(folder, truth, x0, title):
         return f'<path class="{kind}" d="M{points}"/>'
 
     head = f'<text x="{x0 + PAD}" y="24">{title}</text><text class="s" x="{x0 + PAD}" y="45">{error:.1f} cm of error</text>'
-    metre = f'<path class="g" d="M{x0 + PAD} {H - 20}h{scale:.1f}"/><text class="s" x="{x0 + PAD + scale + 8:.1f}" y="{H - 15}">1 metre</text>'
+    metre = (
+        f'<path class="g" d="M{x0 + PAD} {H - 20}h{scale:.1f}"/><text class="s" x="{x0 + PAD + scale + 8:.1f}" y="{H - 15}">1 metre</text>'
+    )
     return head + line(g, "g") + line(p, "p") + metre, error
 
 

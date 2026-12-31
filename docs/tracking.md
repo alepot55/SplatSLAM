@@ -59,12 +59,14 @@ Every sequence that was run:
 
 "Error" and "without the readout" are one run each. **As known live** is the error of each pose at the moment it was computed, before any later correction.
 
+fr1/360 turns on the spot, fast. On that video a [2026 comparison](https://arxiv.org/abs/2609.25746) of six systems gives errors from 17 to 80 cm, 21 for ORB-SLAM3. SplatSLAM is 2.4 cm off, on one run.
+
 ### What is the same, and what is not
 
 The videos, the depth sensor and the measure are the same for every system in the table. These things differ:
 
 - **The final path is the one compared.** It comes after a last adjustment of all the keyframes. The live path, averaged over the five videos, is 2.6 cm off.
-- **Real time.** SplatSLAM reads every frame of the video and takes the time it needs: 7 to 10 frames a second on four CPU cores, for a video of 30. Photo-SLAM and the ORB-SLAM systems run in real time.
+- **Real time.** SplatSLAM reads every frame of the video and takes the time it needs: about 22 frames a second on four CPU cores (fr1/desk), for a video of 30. Photo-SLAM and the ORB-SLAM systems run in real time.
 - **Repeated runs.** The tracker is deterministic, so the five runs start one frame later each time, which changes every keyframe after it. The papers say how they repeat theirs, or do not say it.
 - **Which frames count.** Here every frame with a ground truth within 0.02 seconds. MonoGS measures its keyframes only. SplaTAM's code gives the mean of the error, which is lower than its root mean square.
 - **The depth of fr2.** The depth images of fr2 are read with 5,208 units in a metre, as ORB-SLAM2 does. The published configurations of MonoGS and LoopSplat use 5,000, which leaves a scale error of 4%. With 5,000 the error on fr2/xyz is 1.29 cm in place of 0.62, and the mean of the five 1.6 in place of 1.5.
@@ -72,6 +74,23 @@ The videos, the depth sensor and the measure are the same for every system in th
 - **Which sequences chose the settings.** The settings were chosen on the five videos of the first table, with their ground truth. fr1/xyz, fr1/plant, fr1/teddy, fr1/360 and fr2/desk were run only afterwards, with the settings already fixed.
 
 On fr2/xyz, a slow and steady video, Photo-SLAM and ORB-SLAM are more precise.
+
+## Replica
+
+Eight rendered rooms, with a perfect depth and no rolling shutter (`readout` is 0). Same measure, in centimetres. The settings are the ones of TUM RGB-D; only the noise of the depth is lower, and it was set before the first run.
+
+|  | room0 | room1 | room2 | office0 | office1 | office2 | office3 | office4 | mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [SplaTAM](https://arxiv.org/abs/2603.09673) | 0.31 | 0.40 | 0.29 | 0.47 | 0.27 | 0.29 | 0.32 | 0.72 | 0.38 |
+| [MonoGS](https://arxiv.org/abs/2603.09673) | 0.33 | 0.22 | 0.29 | 0.36 | 0.19 | 0.25 | 0.12 | 0.81 | 0.32 |
+| [Photo-SLAM](https://arxiv.org/abs/2603.09673) | 0.54 | 0.39 | 0.31 | 0.52 | 0.44 | 1.28 | 0.78 | 0.58 | 0.60 |
+| [LoopSplat](https://arxiv.org/abs/2603.09673) | 0.28 | 0.22 | 0.17 | 0.22 | 0.16 | 0.49 | 0.20 | 0.30 | 0.26 |
+| [VarSplat](https://arxiv.org/abs/2603.09673) | 0.20 | 0.23 | 0.19 | 0.26 | 0.15 | 0.34 | 0.15 | 0.35 | 0.23 |
+| [GS-ICP SLAM](https://arxiv.org/abs/2609.25746) | 0.14 | 0.16 | 0.11 | 0.18 | 0.12 | 0.17 | 0.18 | 0.20 | 0.16 |
+| [G2S-ICP SLAM](https://arxiv.org/abs/2609.25746) | 0.14 | 0.16 | 0.10 | 0.19 | 0.12 | 0.16 | 0.17 | 0.20 | 0.15 |
+| **SplatSLAM**, one run | 0.12 | 0.12 | 0.11 | 0.15 | 0.13 | 0.15 | 0.15 | 0.17 | 0.14 |
+
+Here the best systems are level: 0.01 cm between them is less than what a second run can change. Those that align the depth itself (GS-ICP, G2S-ICP) are strong on a perfect depth, and lose more with a real sensor: the same paper gives GS-ICP 13 cm on fr1/desk2 and 18 on fr1/room.
 
 ## Do it again
 
@@ -85,3 +104,5 @@ python benchmarks/table.py outputs outputs-without
 ```
 
 `--start N` begins N frames later: the five runs of the first table are N from 0 to 4, and their numbers are in `benchmarks/repeats.json`.
+
+Replica, as rendered by the authors of iMAP and packed by those of NICE-SLAM (12 GB): `https://cvg-data.inf.ethz.ch/nice-slam/data/Replica.zip`. After a run on each of the eight rooms, `python benchmarks/table.py outputs` prints their table.

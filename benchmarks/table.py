@@ -3,6 +3,8 @@
 The first table compares published.json, copied from the papers, with repeats.json, five runs of SplatSLAM.
 
 python benchmarks/table.py outputs [outputs-without-readout]
+
+With the reports of the eight rooms of Replica in the folder, it prints the table of Replica instead.
 """
 
 import json
@@ -44,6 +46,17 @@ def against_papers():
     print(row(["lowest and highest", "", *[f"{min(r):.2f} to {max(r):.2f}" for r in (*runs, means)]]))
 
 
+def replica(ours):
+    published = json.loads((HERE / "published.json").read_text())["replica"]
+    names = published["sequences"]
+    print(row(["", *names, "mean"]))
+    print(row(["---"] + ["---:"] * (len(names) + 1)))
+    for m in published["methods"]:
+        print(row([f"[{m['name']}]({m['source']})", *map(number, m["ate"]), number(sum(m["ate"]) / len(names))]))
+    a = [ours[n]["ate"]["rmse_cm"] for n in names]
+    print(row(["**SplatSLAM**, one run", *map(number, a), number(sum(a) / len(a))]))
+
+
 def every_sequence(ours, without):
     print(row(["sequence", "frames", "error, cm", "without the readout", "as known live", "keyframes", "loops", "frames lost"]))
     print(row(["---"] + ["---:"] * 7))
@@ -57,6 +70,8 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     ours = reports(sys.argv[1])
+    if "room0" in ours:
+        sys.exit(replica(ours))
     against_papers()
     print()
     every_sequence(ours, reports(sys.argv[2]) if len(sys.argv) > 2 else {})

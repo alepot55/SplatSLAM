@@ -6,9 +6,14 @@ import json
 import os
 import sys
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import numpy as np
+# The matrices here are small: with more than one thread each, NumPy only slows down. It reads this when it is imported.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import numpy as np  # noqa: E402
 
 from .data import load
 from .evaluate import ate, write_tum
@@ -30,9 +35,27 @@ def parser():
     r.add_argument("--frames", type=int, help="read only so many frames")
     r.add_argument("--live-steps", type=int, default=30, help="training steps after each keyframe (default: 30)")
     r.add_argument("--final-steps", type=int, default=7000, help="training steps at the end (default: 7000)")
+    r.add_argument("--workers", type=int, default=os.cpu_count(), help="threads that look for keypoints (default: one for each CPU)")
     r.add_argument("--device", default="cuda")
     r.add_argument("--seed", type=int, default=0)
     return p
+
+
+def ahead(seq, detect, workers):
+    """The frames in order, each with its keypoints: several are read at once, a few ahead of the tracker."""
+
+    def read(i):
+        t, rgb, depth = seq[i]
+        return t, rgb, depth, detect(rgb, depth)
+
+    with ThreadPoolExecutor(workers) as pool:
+        waiting = deque()
+        for i in range(len(seq)):
+            waiting.append(pool.submit(read, i))
+            if len(waiting) > 2 * workers:
+                yield waiting.popleft().result()
+        while waiting:
+            yield waiting.popleft().result()
 
 
 def run(a):
@@ -58,24 +81,20 @@ def run(a):
         settings = MapSettings(live_steps=a.live_steps, final_steps=a.final_steps, seed=a.seed)
         mapper = Mapper(seq.camera, settings, a.device)
 
-    clock = {"read": 0.0, "track": 0.0, "map": 0.0}
-    for i in range(len(seq)):
-        t0 = time.perf_counter()
-        t, rgb, depth = seq[i]
-        t1 = time.perf_counter()
+    start, mapping = time.perf_counter(), 0.0
+    for i, (t, rgb, depth, keypoints) in enumerate(ahead(seq, tracker.detect, a.workers)):
         before = len(tracker.keyframes)
-        tracker.track(rgb, depth)
-        t2 = time.perf_counter()
+        tracker.track(rgb, depth, keypoints)
+        t0 = time.perf_counter()
         if mapper and len(tracker.keyframes) > before:
             if len(mapper.views):
                 mapper.move([k.T for k in tracker.keyframes[:-1]])
             mapper.add(rgb, depth, tracker.keyframes[-1].T, t)
             mapper.live()
-        t3 = time.perf_counter()
-        for k, d in zip(clock, (t1 - t0, t2 - t1, t3 - t2)):
-            clock[k] += d
+        mapping += time.perf_counter() - t0
         if (i + 1) % 100 == 0 or i + 1 == len(seq):
             print(f"frame {i + 1} of {len(seq)}, {len(tracker.keyframes)} keyframes, {len(tracker.loops)} loops", file=sys.stderr)
+    seconds = time.perf_counter() - start
 
     out = a.out / seq.name
     out.mkdir(parents=True, exist_ok=True)
@@ -90,8 +109,8 @@ def run(a):
         "keyframes": len(tracker.keyframes),
         "loops": len(tracker.loops),
         "frames_lost": sum(not f.tracked for f in tracker.frames),
-        "tracking_fps": len(seq) / clock["track"],
-        "mapping_seconds": clock["map"],
+        "tracking_fps": len(seq) / (seconds - mapping),
+        "mapping_seconds": mapping,
         "cpus": os.cpu_count(),
     }
     if seq.truth:
