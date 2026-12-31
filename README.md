@@ -1,106 +1,80 @@
 # SplatSLAM
 
-Rebuilds a room from ordinary video as a cloud of 3D Gaussians, with no depth sensor.
+Follows a depth camera through a room and rebuilds the room as a cloud of 3D Gaussians.
 
 <p><a href="https://alepot55.github.io/alepot55/projects/slam-gaussian-splatting/"><picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/room-still.webp"><img src=".github/readme/room.webp" width="100%" alt="A camera moves through a living room rebuilt as 3D Gaussians: two sofas, a piano, a white column, then a dining table beside a bookcase"></picture></a></p>
 
-Nine seconds inside the map of a living room. Every picture is rendered from the map, none is a frame of the video. The [whole clip](https://alepot55.github.io/alepot55/projects/slam-gaussian-splatting/) lasts 17 seconds and can be paused.
+Nine seconds inside the map of a living room, from the first version of the project (2024). Every picture is rendered from the map, none is a frame of the video.
 
-A bachelor's thesis (Honours Programme, Sapienza University of Rome, 2024), built on `splatfacto`, the Gaussian Splatting method of [Nerfstudio](https://docs.nerf.studio/).
+## How far off the camera is
+
+| system | mean error |
+| --- | ---: |
+| **SplatSLAM** | **1.5** |
+| ORB-SLAM2 (no Gaussians) | 2.0 |
+| Photo-SLAM | 2.7 |
+| VarSplat | 3.2 |
+| LoopSplat | 3.3 |
+| MonoGS | 4.0 |
+| SplaTAM | 5.5 |
+
+Mean error of the path on the five TUM RGB-D videos that papers on Gaussian SLAM report, in centimetres. Lower is better. SplatSLAM is the mean of five runs on a CPU, slower than real time; the numbers of the others come from published papers. [Every video, what differs between the systems, and how to run it again](docs/tracking.md).
+
+On the eight rendered rooms of Replica the mean is 0.14 cm, level with the best published (0.15).
+
+![The path of the camera in fr1/room seen from above, drawn on the ground truth. Without the correction the error is 4.6 cm, with it 2.3 cm](docs/fr1-room.svg)
+
+A Kinect reads each picture row by row while the camera moves, so the bottom of a picture is seen from another place than the top. SplatSLAM moves every keypoint to where it would be in a picture taken all at once. The papers of the other systems in the table do not mention such a correction.
 
 ## Try it
 
-You need an NVIDIA GPU, Python 3.10 and the CUDA 11.8 toolkit: `gsplat` compiles its kernels on the first run, so `nvcc` has to be on the path.
+The camera alone needs no GPU:
 
 ```bash
-pip install torch==2.1.2+cu118 torchvision==0.16.2+cu118 nerfstudio==1.0.1 "numpy<2" \
-  --extra-index-url https://download.pytorch.org/whl/cu118
-
 git clone https://github.com/alepot55/SplatSLAM.git
 cd SplatSLAM
 pip install -e .
+
+mkdir data
+curl -L https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_desk.tgz | tar xz -C data
+splatslam run data/rgbd_dataset_freiburg1_desk --no-map
 ```
 
-Keep these versions. Later releases of Nerfstudio changed the functions this code calls.
+The path of the camera and the error are in `outputs/rgbd_dataset_freiburg1_desk/`.
 
-Then film a room and train on the video. `ns-process-data` finds the camera positions, and needs COLMAP and `ffmpeg` installed:
+The map needs an NVIDIA GPU, with PyTorch and [gsplat](https://github.com/nerfstudio-project/gsplat):
 
 ```bash
-ns-process-data video --data room.mp4 --output-dir data/room
-ns-train gaussian_splatting_slam --data data/room
+pip install -e ".[map]"
+splatslam run data/rgbd_dataset_freiburg1_desk
 ```
 
-The terminal prints the address of the viewer. The map is saved under `outputs/room/`, and opens again with `ns-viewer --load-config` and the path of its `config.yml`. A capture from Polycam or Record3D works in place of the video, with `ns-process-data polycam` or `record3d`.
+`map.ply` opens in any viewer of Gaussian Splatting. `gsplat` compiles its kernels on the first run, so `nvcc` has to be on the path; its [ready-made builds](https://docs.gsplat.studio/main/installation.html) avoid that.
 
-## What the map is made of
+## What is inside
 
-<p><picture><source media="(min-width: 768px)" srcset=".github/readme/gaussians-row.webp"><img src=".github/readme/gaussians.webp" width="100%" alt="The same view of the living room four times: a blur, rough shapes, a soft picture, and the sharp rendered view"></picture></p>
+| file | what it does |
+| --- | --- |
+| `splatslam/tracker.py` | where the camera is, the keyframes, the loops |
+| `splatslam/features.py` | keypoints, how they are matched, which places look alike |
+| `splatslam/optimize.py` | least squares: one pose, poses and points together, a graph of poses |
+| `splatslam/mapper.py` | the Gaussians: they follow their keyframe when the tracker corrects it |
+| `splatslam/raster.py` | `gsplat` on a GPU, a small renderer in plain PyTorch for the tests |
 
-One view of the room, redrawn for this page with 8, 128 and 1,200 flat Gaussians, then the view as the map renders it. A Gaussian is a soft ellipse with a position, a shape, a colour and an opacity. The map holds them in three dimensions, with a colour that changes with the viewpoint.
+## What it does not do yet
 
-Training renders the map from the position of a frame, compares the two pictures and corrects the Gaussians. Where the map is too coarse, it adds new ones.
+- **It needs a depth image for every picture.** A phone video alone is not enough.
+- **The map has no published numbers.** It is tested on small synthetic scenes; its measures on TUM RGB-D and Replica are still to be made.
+- **It is not real time.** The tracker reads about 22 frames a second on four CPU cores; the videos have 30.
+- **It reads recorded videos**, in the formats of TUM RGB-D and Replica, not a live camera.
 
-## What it does not do
+For a live system with ROS 2 that estimates the depth from colour images, see [RGBD-3DGS-SLAM](https://github.com/jagennath-hari/RGBD-3DGS-SLAM) by Jagennath Hari, which grew from the first version of this project.
 
-- **It is not live.** All the frames and their camera positions have to be there before training, which takes them in random order.
-- **It does not track the camera.** `tracker.py` gives each frame a pose offset, but no optimiser receives it, so the camera positions stay the ones it was given.
-- **It turns no frame away by default.** The overlap test gives two identical views a score of 0.5, and the threshold is 0.8. With `--pipeline.covisibility-threshold 0.4`, a frame is used only if it overlaps less than 80 percent with each of the last ten. If no frame passes, training waits forever.
-- **It has no quality numbers.** It was tried on videos of a living room, a room and a kitchen, and the results were judged by eye.
+## The thesis of 2024
 
-<p><img src=".github/readme/column.webp" width="640" alt="Left, a white column torn into streaks. Right, the same column with clean edges"></p>
-
-The same column, two seconds apart in the clip: torn from one viewpoint, whole from the other.
+A bachelor's thesis (Honours Programme, Sapienza University of Rome), built on `splatfacto`, the Gaussian Splatting method of [Nerfstudio](https://docs.nerf.studio/). It takes camera positions already computed by COLMAP and trains the map; it does not track the camera. The code is in `gaussian_splatting_slam/`, unchanged. [How to run it, and what it does](docs/thesis.md).
 
 ## Reference
-
-<details>
-<summary>Options</summary>
-
-- `--max-num-iterations`, default 60,000: training steps
-- `--pipeline.max-window`, default 10: how many recent frames a new one is compared with
-- `--pipeline.covisibility-threshold`, default 0.8: the score at which a frame is turned away. Scores go from 0 to 0.5.
-- `--pipeline.model.warmup-length`, default 1,000: steps before Gaussians are added or removed
-- `--pipeline.model.refine-every`, default 199: a round of adding and removing at each multiple of this number, on odd steps only. An even number turns the rounds off.
-
-The options of `splatfacto` work too. `ns-train gaussian_splatting_slam --help` lists them all.
-
-</details>
-
-<details>
-<summary>What changes from splatfacto</summary>
-
-| | `splatfacto` 1.0.1 | here |
-| --- | --- | --- |
-| training steps | 30,000 | 60,000 |
-| Gaussians added and removed | every 100 steps, after 500 | every 398 steps, after 1,000 |
-| learning rate of the positions, at the start | 0.00016 | 0.000016 |
-| choice of the frame | random | random, then the overlap test |
-
-| file | what is in it |
-| --- | --- |
-| `config.py` | the method that `ns-train` finds, with its defaults |
-| `pipeline.py` | the window of ten frames and the choice of the next one |
-| `model.py` | the overlap between two views, and steps that alternate between mapping and tracking |
-| `tracker.py` | the pose offset of each frame |
-
-</details>
-
-<details>
-<summary>The three rooms, as videos</summary>
-
-Living room
-
-<video src="https://github.com/alessandro-potenza/Gaussian_Splatting_SLAM/assets/61759069/91978c1e-f757-4e60-9f89-8a4325a594fb" controls width="100%"></video>
-
-Room
-
-<video src="https://github.com/alessandro-potenza/Gaussian_Splatting_SLAM/assets/61759069/3873ef02-11ca-4fdb-bbb8-a02bf7c55339" controls width="100%"></video>
-
-Kitchen
-
-<video src="https://github.com/alessandro-potenza/Gaussian_Splatting_SLAM/assets/61759069/efa44483-a665-41ca-8e2f-37018e24aff4" controls width="100%"></video>
-
-</details>
 
 <details>
 <summary>Citation</summary>
