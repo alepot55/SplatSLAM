@@ -17,7 +17,7 @@ import numpy as np  # noqa: E402
 
 from .data import load
 from .evaluate import ate, write_tum
-from .geometry import inverse
+from .geometry import inverse, se3_log
 from .tracker import Settings, Tracker
 
 
@@ -86,10 +86,10 @@ def run(a):
         before = len(tracker.keyframes)
         tracker.track(rgb, depth, keypoints)
         t0 = time.perf_counter()
-        if mapper and len(tracker.keyframes) > before:
+        if mapper is not None and len(tracker.keyframes) > before:
             if len(mapper.views):
                 mapper.move([k.T for k in tracker.keyframes[:-1]])
-            mapper.add(rgb, depth, tracker.keyframes[-1].T, t)
+            mapper.add(rgb, depth, tracker.keyframes[-1].T, t, se3_log(tracker.motion))
             mapper.live()
         mapping += time.perf_counter() - t0
         if (i + 1) % 100 == 0 or i + 1 == len(seq):
@@ -116,44 +116,59 @@ def run(a):
     if seq.truth:
         report["ate"] = ate(seq.times, poses, seq.truth)
         report["ate_online"] = ate(seq.times, online, seq.truth)
-    if mapper:
+    if mapper is not None:
         t0 = time.perf_counter()
-        mapper.move([k.T for k in tracker.keyframes])
+        speeds = speed(seq.times, inverse(poses))
+        mapper.move([k.T for k in tracker.keyframes], [speeds[k.frame] for k in tracker.keyframes])
         mapper.refine(report=lambda i, loss, n: print(f"step {i}, loss {loss:.4f}, {n} Gaussians", file=sys.stderr))
         report["final_seconds"] = time.perf_counter() - t0
         report["gaussians"] = len(mapper)
-        report["pictures"] = pictures(seq, mapper, inverse(poses), {f.frame for f in tracker.keyframes})
+        report["pictures"] = pictures(seq, mapper, inverse(poses), speeds, {f.frame for f in tracker.keyframes}, out)
         mapper.save_ply(out / "map.ply")
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     return report
 
 
-def pictures(seq, mapper, poses, keyframes, step=5):
-    """How close the map is to the video, on one frame in `step`: apart, the frames the map was trained on and the others."""
+def speed(times, poses, frame=1 / 30):
+    """How the camera moves in the time of a frame, at each frame, from the poses around it (world to camera)."""
+    a, b = np.maximum(np.arange(len(times)) - 1, 0), np.minimum(np.arange(len(times)) + 1, len(times) - 1)
+    return se3_log(poses[b] @ inverse(poses[a])) * (frame / np.maximum(times[b] - times[a], 1e-6))[:, None]
+
+
+def pictures(seq, mapper, poses, speeds, keyframes, out, step=5):
+    """How close the map is to the video: on every frame it was trained on, which is what papers give, on the others, and
+    on both together as they come in the video. Of the frames it never saw, one in `step`. Three of those are written
+    to `out`, the video at the left and the map at the right."""
+    import cv2
     import torch
 
     from .mapper import psnr, ssim
 
-    found = {"trained": [], "unseen": []}
+    unseen = [i for i in range(0, len(seq), step) if i not in keyframes]
+    shown = {unseen[len(unseen) * k // 4] for k in (1, 2, 3)} if unseen else set()
+    found = {"trained": [], "unseen": [], "all": []}
     with torch.no_grad():
-        for i in range(0, len(seq), step):
+        for i in sorted(keyframes | set(range(0, len(seq), step))):
             t, rgb, depth = seq[i]
-            v = mapper.view(rgb, depth, poses[i], t)
-            made = mapper.picture(v.T, t)
+            v = mapper.view(rgb, depth, poses[i], t, speeds[i])
+            made = mapper.picture(v.T, t, v)
             used = v.depth >= 0
             truth = v.rgb.float() / 255
             m = used[..., None].float()
             depth_error = float("nan")
             known = v.depth > 0
             if known.any():
-                depth_error = float((mapper.render(v.T).depth[known] - v.depth[known]).abs().mean() * 100)
-            found["trained" if i in keyframes else "unseen"].append(
-                [psnr(made, truth, used), float(ssim(made * m, truth * m)), depth_error]
-            )
-    every = found["trained"] + found["unseen"]
+                depth_error = float((mapper.seen(v).depth[known] - v.depth[known]).abs().mean() * 100)
+            quality = [psnr(made, truth, used), float(ssim(made * m, truth * m)), depth_error]
+            found["trained" if i in keyframes else "unseen"].append(quality)
+            if i in shown:
+                pair = (torch.cat([truth, made], 1) * 255).byte().cpu().numpy()
+                cv2.imwrite(str(out / f"frame-{i:05d}.jpg"), pair[..., ::-1])
+            if i % step == 0:
+                found["all"].append(quality)
     names = ("psnr", "ssim", "depth_l1_cm")
-    return {k: dict(zip(names, np.nanmean(v, 0).tolist()), count=len(v)) for k, v in (*found.items(), ("all", every)) if v}
+    return {k: dict(zip(names, np.nanmean(v, 0).tolist()), count=len(v)) for k, v in found.items() if v}
 
 
 def main(argv=None):

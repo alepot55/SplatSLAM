@@ -1,0 +1,137 @@
+{
+  "note": "PSNR in dB, SSIM, and depth error in centimetres of the map on an NVIDIA T4, one run for each video. trained: every keyframe. unseen: one in five of the other frames. without: the same, with the rolling shutter corrected in the tracker but not in the map.",
+  "ours": {
+    "fr1_desk": {
+      "trained": [
+        26.479,
+        0.885,
+        3.219
+      ],
+      "unseen": [
+        25.444,
+        0.864,
+        2.623
+      ],
+      "without_unseen_psnr": 24.097
+    },
+    "fr1_desk2": {
+      "trained": [
+        25.493,
+        0.865,
+        4.465
+      ],
+      "unseen": [
+        24.153,
+        0.843,
+        3.93
+      ],
+      "without_unseen_psnr": 22.859
+    },
+    "fr1_room": {
+      "trained": [
+        25.772,
+        0.854,
+        4.245
+      ],
+      "unseen": [
+        24.557,
+        0.835,
+        3.907
+      ],
+      "without_unseen_psnr": 23.378
+    },
+    "fr2_xyz": {
+      "trained": [
+        27.901,
+        0.886,
+        2.202
+      ],
+      "unseen": [
+        27.644,
+        0.882,
+        2.215
+      ],
+      "without_unseen_psnr": 27.391
+    },
+    "fr3_long_office_household": {
+      "trained": [
+        26.713,
+        0.877,
+        4.889
+      ],
+      "unseen": [
+        26.299,
+        0.873,
+        4.989
+      ],
+      "without_unseen_psnr": 25.877
+    }
+  },
+  "published_sequences": [
+    "fr1_desk",
+    "fr2_xyz",
+    "fr3_long_office_household"
+  ],
+  "published": [
+    {
+      "name": "LoopSplat",
+      "one_map": true,
+      "psnr": [
+        22.03,
+        22.68,
+        23.47
+      ],
+      "source": "https://arxiv.org/abs/2603.09673"
+    },
+    {
+      "name": "SplaTAM",
+      "one_map": true,
+      "psnr": [
+        22.0,
+        24.5,
+        21.9
+      ],
+      "source": "https://arxiv.org/abs/2603.09673"
+    },
+    {
+      "name": "VarSplat",
+      "one_map": true,
+      "psnr": [
+        22.03,
+        23.85,
+        23.53
+      ],
+      "source": "https://arxiv.org/abs/2603.09673"
+    },
+    {
+      "name": "Gaussian-SLAM",
+      "one_map": false,
+      "psnr": [
+        24.01,
+        25.02,
+        26.13
+      ],
+      "source": "https://arxiv.org/abs/2603.09673"
+    },
+    {
+      "name": "VTGS-SLAM",
+      "one_map": false,
+      "psnr": [
+        27.09,
+        33.01,
+        30.5
+      ],
+      "source": "https://arxiv.org/abs/2603.21055"
+    },
+    {
+      "name": "SGAD-SLAM",
+      "one_map": false,
+      "psnr": [
+        39.21,
+        36.74,
+        39.86
+      ],
+      "source": "https://arxiv.org/abs/2603.21055"
+    }
+  ]
+}

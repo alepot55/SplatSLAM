@@ -10,7 +10,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .raster import render
+from .geometry import se3_exp
+from .raster import Render, render
 
 SH0 = 0.28209479177387814
 
@@ -36,6 +37,7 @@ class View:
     depth: torch.Tensor  # (h, w) float, 0 where unknown
     T: torch.Tensor  # world to camera
     time: float
+    rows: torch.Tensor | None = None  # (h, 3, 4), for a rolling shutter: from the camera at each row to the one at T
 
 
 RATES = {"means": 1.6e-4, "sh0": 2.5e-3, "shN": 1.25e-4, "opacities": 5e-2, "scales": 5e-3, "quats": 1e-3}
@@ -71,8 +73,9 @@ class Mapper:
 
     # ---- pictures in, pictures out
 
-    def view(self, rgb, depth, T, time=0.0):
-        """The picture as a camera without distortion would take it. A pixel with no source gets depth -1: unused."""
+    def view(self, rgb, depth, T, time=0.0, speed=None):
+        """The picture as a camera without distortion would take it. A pixel with no source gets depth -1: unused.
+        `speed` is how the camera moves in the time of a frame, for a rolling shutter."""
         if self.undistort is not None:
             import cv2
 
@@ -83,7 +86,42 @@ class Mapper:
             torch.from_numpy(np.ascontiguousarray(depth)).float().to(self.device),
             torch.as_tensor(T, dtype=torch.float32, device=self.device),
             float(time),
+            self.rows(speed),
         )
+
+    def rows(self, speed):
+        c = self.camera
+        if speed is None or not c.readout:
+            return None
+        late = (np.arange(c.height) / c.height - 0.5) * c.readout
+        back = se3_exp(-late[:, None] * np.asarray(speed))[:, :3]
+        return torch.as_tensor(back, dtype=torch.float32, device=self.device)
+
+    def points(self, v):
+        """The point that each pixel sees, from the camera at v.T: (h, w, 3). Where the depth is unknown, the median."""
+        c, z = self.camera, v.depth
+        known = z > 0
+        z = torch.where(known, z, z[known].median() if known.any() else torch.ones_like(z))
+        y, x = torch.meshgrid(*(torch.arange(n, device=self.device) + 0.5 for n in z.shape), indexing="ij")
+        P = torch.stack([(x - self.K[0, 2]) / c.fx * z, (y - self.K[1, 2]) / c.fy * z, z], -1)
+        if v.rows is None:
+            return P
+        return torch.einsum("hij,hwj->hwi", v.rows[:, :, :3], P) + v.rows[:, None, :, 3]
+
+    def seen(self, v):
+        """The map as the camera of v takes it: with a rolling shutter each row comes from its own pose."""
+        r = self.render(v.T)
+        if v.rows is None:
+            return r
+        c = self.camera
+        with torch.no_grad():
+            P = self.points(v)
+            z = P[..., 2].clamp(min=1e-3)
+            u, w = c.fx * P[..., 0] / z + self.K[0, 2], c.fy * P[..., 1] / z + self.K[1, 2]
+            grid = torch.stack([2 * u / c.width - 1, 2 * w / c.height - 1], -1)
+        flat = torch.cat([r.rgb, r.depth[..., None], r.alpha[..., None]], -1).permute(2, 0, 1)[None]
+        out = F.grid_sample(flat, grid[None], padding_mode="border", align_corners=False)[0].permute(1, 2, 0)
+        return Render(out[..., :3], out[..., 3], out[..., 4], r.info)
 
     def render(self, T):
         g = self.g
@@ -95,10 +133,12 @@ class Mapper:
     def exposed(self, rgb, e):
         return rgb * e[0].exp() + e[1]
 
-    def picture(self, T, time=None):
-        """The map seen from T. With a time, the exposure is the one of the two keyframes around it."""
+    def picture(self, T, time=None, view=None):
+        """The map seen from T. With a time, the exposure is the one of the two keyframes around it. With a view, it is
+        taken as the camera of that view does, row by row if its shutter is rolling."""
         with torch.no_grad():
-            rgb = self.render(torch.as_tensor(T, dtype=torch.float32, device=self.device)).rgb
+            T = torch.as_tensor(T, dtype=torch.float32, device=self.device)
+            rgb = (self.render(T) if view is None else self.seen(view)).rgb
             if time is not None and self.settings.exposure and self.views:
                 t = np.array([v.time for v in self.views])
                 b = int(np.clip(np.searchsorted(t, time), 0, len(t) - 1))
@@ -109,9 +149,9 @@ class Mapper:
 
     # ---- the map grows
 
-    def add(self, rgb, depth, T, time=0.0):
+    def add(self, rgb, depth, T, time=0.0, speed=None):
         """A new keyframe: Gaussians where the map has nothing, or has something behind what the camera sees."""
-        v = self.view(rgb, depth, T, time)
+        v = self.view(rgb, depth, T, time, speed)
         s = self.settings
         o = int(self.rng.integers(s.stride))
         want = torch.zeros_like(v.depth, dtype=torch.bool)
@@ -119,7 +159,7 @@ class Mapper:
         want &= (v.depth > 0) & (v.depth < s.max_depth)
         if len(self):
             with torch.no_grad():
-                r = self.render(v.T)
+                r = self.seen(v)
             want &= (r.alpha < 0.5) | (v.depth < 0.95 * r.depth)
         y, x = want.nonzero(as_tuple=True)
         room = s.cap - len(self)
@@ -127,7 +167,7 @@ class Mapper:
             pick = torch.as_tensor(self.rng.permutation(len(y))[: max(room, 0)], device=self.device)
             y, x = y[pick], x[pick]
         z, c = v.depth[y, x], self.camera
-        P = torch.stack([(x + 0.5 - self.K[0, 2]) / c.fx * z, (y + 0.5 - self.K[1, 2]) / c.fy * z, z], 1)
+        P = self.points(v)[y, x]
         R, t = v.T[:3, :3], v.T[:3, 3]
         n = len(z)
         size = (z * s.stride / (2 * c.fx)).clamp(min=1e-4).log()
@@ -161,8 +201,10 @@ class Mapper:
         self._replace(lambda k, p: p[keep], lambda k, m: m[keep])
         self.owner = self.owner[keep]
 
-    def move(self, poses):
+    def move(self, poses, speeds=None):
         """The keyframes are now at `poses`: each takes its Gaussians along."""
+        for v, speed in zip(self.views, speeds if speeds is not None else []):
+            v.rows = self.rows(speed)
         new = torch.as_tensor(np.asarray(poses), dtype=torch.float32, device=self.device)
         old = torch.stack([v.T for v in self.views])
         if torch.equal(new, old):
@@ -195,7 +237,7 @@ class Mapper:
 
     def step(self, k, strategy=None, state=None, i=0):
         v, e = self.views[k], self.exposure[k]
-        r = self.render(v.T)
+        r = self.seen(v)
         if strategy:
             strategy.step_pre_backward(self.g, self.opt, state, i, r.info)
         loss = self.loss(r, v, e)

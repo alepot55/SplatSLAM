@@ -1,3 +1,5 @@
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -5,18 +7,24 @@ torch = pytest.importorskip("torch")
 
 from splatslam.geometry import Camera, se3_exp  # noqa: E402
 from splatslam.mapper import Mapper, MapSettings, psnr, ssim  # noqa: E402
+from splatslam.raster import Render  # noqa: E402
 
 from .conftest import Room  # noqa: E402
 
 CAMERA = Camera(26.0, 26.0, 15.5, 11.5, 32, 24)
 
 
+def smooth_room():
+    room = Room(CAMERA)
+    room.walls = np.stack([np.stack([np.full((512, 512), 60 + 30 * k), *np.mgrid[:512, :512] // 3], -1) for k in range(6)]).astype(np.uint8)
+    return room
+
+
 @pytest.fixture(scope="module")
 def built():
     torch.manual_seed(0)
     torch.set_num_threads(1)
-    room = Room(CAMERA)
-    room.walls = np.stack([np.stack([np.full((512, 512), 60 + 30 * k), *np.mgrid[:512, :512] // 3], -1) for k in range(6)]).astype(np.uint8)
+    room = smooth_room()
     T = se3_exp([[0.05 * i, 0, 0, 0, 0.06 * i, 0] for i in range(5)])
     m = Mapper(CAMERA, MapSettings(stride=2), "cpu")
     for i in (0, 1, 3, 4):
@@ -63,3 +71,18 @@ def test_ssim_of_a_picture_with_itself():
     a = torch.rand(20, 30, 3)
     assert abs(float(ssim(a, a)) - 1) < 1e-5
     assert float(ssim(a, torch.rand(20, 30, 3))) < 0.3
+
+
+def test_rolling_shutter_bends_the_picture_as_the_camera_does(monkeypatch, room, camera):
+    camera = dataclasses.replace(camera, readout=0.8)
+    speed = np.array([0.02, 0, 0, 0.03, 0.05, 0.04])
+    T = se3_exp(np.array([0.1, 0, 0, 0, 0.2, 0]))
+    rgb, depth = (torch.tensor(x).float() for x in room(T))
+    rolling, rolling_depth = room(T, (camera.readout, speed))
+    m = Mapper(camera, device="cpu")
+    monkeypatch.setattr(m, "render", lambda T: Render(rgb / 255, depth, torch.ones_like(depth), {}))
+    truth = torch.tensor(rolling) / 255
+    v = m.view(rolling, rolling_depth, T, 0.0, speed)
+    inside = (slice(20, -20), slice(20, -20))
+    assert psnr(m.seen(v).rgb[inside], truth[inside]) > psnr(rgb[inside] / 255, truth[inside]) + 10
+    assert (m.seen(v).depth[inside] - v.depth[inside]).abs().mean() < 0.05
