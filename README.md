@@ -26,6 +26,12 @@ On the eight rendered rooms of Replica the mean is 0.14 cm, level with the best 
 
 A Kinect reads each picture row by row while the camera moves, so the bottom of a picture is seen from another place than the top. SplatSLAM moves every keypoint to where it would be in a picture taken all at once. The papers of the other systems in the table do not mention such a correction.
 
+![A desk with two screens, cables, books and a telephone: the video at the left, the map at the right, almost the same](docs/fr1-desk.jpg)
+
+A frame of fr1/desk that the map never used: the video at the left, the map at the right. The video is from [TUM RGB-D](https://cvg.cit.tum.de/data/datasets/rgbd-dataset) (CC BY 4.0).
+
+The same correction is in the map. On the three videos that papers report, pictures drawn from it reach 27.0 dB of PSNR, against 23.1 for the best published system found that keeps one map for the whole video (VarSplat), and 26.5 on frames the map never used. Systems that tie Gaussians to each picture score higher on the pictures they were built from. [The map, measured](docs/mapping.md).
+
 ## Try it
 
 The camera alone needs no GPU:
@@ -49,7 +55,7 @@ pip install -e ".[map]"
 splatslam run data/rgbd_dataset_freiburg1_desk
 ```
 
-`map.ply` opens in any viewer of Gaussian Splatting. `gsplat` compiles its kernels on the first run, so `nvcc` has to be on the path; its [ready-made builds](https://docs.gsplat.studio/main/installation.html) avoid that.
+`map.ply` opens in any viewer of Gaussian Splatting. `gsplat` compiles its kernels on the first run, so `nvcc` has to be on the path. [The versions that were used](docs/mapping.md#do-it-again) need no compiler.
 
 ## What is inside
 
@@ -64,7 +70,6 @@ splatslam run data/rgbd_dataset_freiburg1_desk
 ## What it does not do yet
 
 - **It needs a depth image for every picture.** A phone video alone is not enough.
-- **The map has no published numbers.** It is tested on small synthetic scenes; its measures on TUM RGB-D and Replica are still to be made.
 - **It is not real time.** The tracker reads about 22 frames a second on four CPU cores; the videos have 30.
 - **It reads recorded videos**, in the formats of TUM RGB-D and Replica, not a live camera.
 
